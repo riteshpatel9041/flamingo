@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Flamingo — AI Clipper</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦩</text></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">🦩 <b>Flamingo</b> <span class="tag">free AI clipper</span></div>
+  <div class="chips" id="chips"></div>
+  <button class="btn ghost" id="btnSettings" title="API keys and engines">⚙ Settings</button>
+</header>
+
+<div class="layout">
+  <aside class="side">
+    <section class="card">
+      <h2>New project</h2>
+      <label class="lbl" for="source">YouTube link or video file</label>
+      <div class="row">
+        <input id="source" type="text" placeholder="https://youtube.com/watch?v=…  or  D:\Videos\talk.mp4" autocomplete="off">
+        <button class="btn" id="btnBrowse" title="Pick a file on this PC">📁</button>
+      </div>
+      <p class="hint" id="linkHint" hidden>Only the audio and the clip seconds are fetched, never the full video. Use videos you own or have permission to use.</p>
+      <div id="newOptions"></div>
+      <button class="btn primary wide" id="btnCreate">✨ Find clips</button>
+      <p class="hint">Caption, framing and export settings live in each project's <b>Settings</b> tab and are remembered for new projects.</p>
+    </section>
+
+    <section class="card">
+      <h2>Projects</h2>
+      <div id="projectList" class="plist"><div class="empty">No projects yet.</div></div>
+    </section>
+  </aside>
+
+  <main class="main">
+    <div id="jobBar" class="jobbar"></div>
+    <div id="projectView">
+      <div class="welcome">
+        <h1>Turn long videos into vertical clips</h1>
+        <ol>
+          <li>Paste a YouTube link or pick a video file.</li>
+          <li>Flamingo transcribes it (English, Hindi or Hinglish) and picks the best moments.</li>
+          <li>Tune captions, framing and quality in <b>Settings</b>, tweak each clip, then export.</li>
+        </ol>
+        <p class="hint">Tip: add free Groq and Gemini keys in <b>⚙ Settings</b> (top right) for faster transcription and smarter picks. Without keys everything still runs locally.</p>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- App settings (keys, engines) -->
+<dialog id="dlgSettings" class="dlg">
+  <form method="dialog" id="formSettings">
+    <h2>Settings</h2>
+    <p class="hint">Keys are saved only on this PC (storage/settings.json).</p>
+    <fieldset>
+      <legend>Transcription</legend>
+      <label class="lbl">Groq API key <a href="https://console.groq.com/keys" target="_blank" rel="noopener">get free key</a></label>
+      <input name="groq_api_key" type="password" autocomplete="off" placeholder="gsk_…">
+      <label class="lbl">Groq model</label>
+      <select name="groq_model"><option>whisper-large-v3</option><option>whisper-large-v3-turbo</option></select>
+      <div class="grid2">
+        <div><label class="lbl">Local fallback model</label>
+          <select name="local_whisper_model"><option>large-v3-turbo</option><option>medium</option><option>small</option><option>base</option></select></div>
+        <div><label class="lbl">Local device</label>
+          <select name="local_whisper_device"><option value="auto">Auto</option><option value="cuda">GPU (CUDA)</option><option value="cpu">CPU</option></select></div>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Clip picking &amp; Hinglish (AI)</legend>
+      <label class="lbl">Gemini API key <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">get free key</a></label>
+      <input name="gemini_api_key" type="password" autocomplete="off" placeholder="AIza…">
+      <label class="lbl">Gemini model</label>
+      <input name="gemini_model" type="text" placeholder="gemini-flash-latest">
+      <label class="lbl">Backup AI on your Groq key (free, no extra account)</label>
+      <select name="groq_llm_model">
+        <option value="openai/gpt-oss-120b">gpt-oss-120b (best)</option>
+        <option value="qwen/qwen3.8-27b">qwen3.8-27b</option>
+        <option value="openai/gpt-oss-20b">gpt-oss-20b (fastest)</option>
+        <option value="">Off</option>
+      </select>
+      <details>
+        <summary>Backup: OpenAI-compatible endpoint (OmniRoute, OpenRouter, Ollama…)</summary>
+        <label class="lbl">Base URL</label><input name="openai_base_url" type="text" placeholder="http://localhost:20128/v1">
+        <label class="lbl">Model</label><input name="openai_model" type="text" placeholder="model name">
+        <label class="lbl">API key (if needed)</label><input name="openai_api_key" type="password" autocomplete="off">
+      </details>
+    </fieldset>
+    <fieldset>
+      <legend>Rendering</legend>
+      <label class="check"><input type="checkbox" name="use_nvenc"> Use NVIDIA GPU encoder (NVENC) when available</label>
+    </fieldset>
+    <div id="testResult" class="hint"></div>
+    <div class="actions">
+      <button type="button" class="btn" id="btnTest">Test connections</button>
+      <span class="spacer"></span>
+      <button value="cancel" class="btn ghost">Close</button>
+      <button type="button" class="btn primary" id="btnSaveSettings">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- File browser -->
+<dialog id="dlgBrowse" class="dlg">
+  <h2>Pick a video</h2>
+  <div class="row"><input id="browsePath" type="text"><button class="btn" id="btnGo">Go</button></div>
+  <div id="browseList" class="browse"></div>
+  <div class="actions"><span class="spacer"></span><button class="btn ghost" id="btnBrowseClose">Close</button></div>
+</dialog>
+
+<!-- Caption editor -->
+<dialog id="dlgCaptions" class="dlg wide">
+  <h2>Edit captions</h2>
+  <div class="row"><label class="lbl" for="capScript">Script</label><select id="capScript"></select>
+    <span class="spacer"></span><span class="hint" id="capInfo"></span></div>
+  <div id="capLines" class="caplines"></div>
+  <div class="actions"><span class="spacer"></span>
+    <button class="btn ghost" id="btnCapClose">Cancel</button>
+    <button class="btn primary" id="btnCapSave">Save captions</button></div>
+</dialog>
+
+<!-- Add a clip by hand -->
+<dialog id="dlgAddClip" class="dlg">
+  <h2>Add a clip</h2>
+  <p class="hint">Times as seconds (95.5) or minutes:seconds (1:35.5).</p>
+  <div class="grid2">
+    <div><label class="lbl" for="newStart">Start</label><input id="newStart" type="text" placeholder="1:20"></div>
+    <div><label class="lbl" for="newEnd">End</label><input id="newEnd" type="text" placeholder="1:55"></div>
+  </div>
+  <label class="lbl" for="newTitle">Title (optional)</label><input id="newTitle" type="text">
+  <div class="actions"><span class="spacer"></span>
+    <button class="btn ghost" id="btnAddClose">Cancel</button>
+    <button class="btn primary" id="btnAddSave">Add clip</button></div>
+</dialog>
+
+<div id="toasts" class="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

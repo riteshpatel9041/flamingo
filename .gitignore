@@ -1,0 +1,11 @@
+venv/
+storage/
+__pycache__/
+*.pyc
+.pytest_cache/
+# downloaded by setup.bat (scripts/fetch_assets.py)
+assets/fonts/
+assets/models/
+# personal / machine-specific
+.claude/settings.local.json
+*.part.mp4

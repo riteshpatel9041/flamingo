@@ -1,0 +1,236 @@
+"""Final 1080x1920 render: crop/fit + captions + loudness normalisation, encoded on the GPU (NVENC)
+with an automatic CPU (x264) fallback."""
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+from pathlib import Path
+
+from app.config import FFMPEG, FONTS_DIR, load_settings
+from app.media import MediaError, input_args, nvenc_available, probe, require_ffmpeg
+from app.reels import zoom_expr
+from app.reframe import crop_x_expr
+
+log = logging.getLogger("flamingo")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+OUT_W, OUT_H = 1080, 1920
+SIZES = {"1080": (1080, 1920), "720": (720, 1280)}
+# (NVENC cq, x264 crf, max bitrate). Shorts/Reels/TikTok re-encode uploads to ~4-6 Mbps, so more is wasted.
+QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "6M"), "small": (29, 27, "3500K")}
+
+
+def layout_chain(plan: dict, src: str, out: str, out_w: int = OUT_W, out_h: int = OUT_H, shift: float = 0.0) -> str:
+    """9:16 framing for one input. `shift`: the input starts this many seconds into the clip."""
+    layout = plan.get("layout", "fit")
+    if layout == "crop":
+        pieces = [(t0 - shift, t1 - shift, x0, x1) for t0, t1, x0, x1 in plan["pieces"]]
+        x = crop_x_expr(pieces)
+        return (f"[{src}]crop=w={plan['crop_w']}:h={plan['crop_h']}:x='{x}':y=0,"
+                f"scale={out_w}:{out_h}:flags=lanczos:out_range=tv,setsar=1[{out}]")
+    if layout == "vertical":
+        return (f"[{src}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv,"
+                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[{out}]")
+    # fit over a blurred copy of itself
+    return (f"[{src}]split=2[{out}_b][{out}_f];"
+            f"[{out}_b]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,"
+            f"scale={out_w}:{out_h}:out_range=tv,eq=brightness=-0.08,setsar=1[{out}_bg];"
+            f"[{out}_f]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv,"
+            f"setsar=1[{out}_fg];[{out}_bg][{out}_fg]overlay=(W-w)/2:(H-h)/2[{out}]")
+
+
+def video_filter(plan: dict, ass_name: str | None, out_w: int = OUT_W, out_h: int = OUT_H) -> str:
+    """Plain clip (no Reels edits): framing + captions."""
+    chain = layout_chain(plan, "0:v", "lay", out_w, out_h)
+    tail = f",ass={ass_name}:fontsdir=fonts" if ass_name else ""
+    return chain + f";[lay]null{tail},format=yuv420p[v]"
+
+
+def build_graph(*, plan: dict, ass_name: str | None, out_w: int, out_h: int, edit: dict,
+                v_main: str, a_main: str | None, v_cold: str | None, a_cold: str | None,
+                music: str | None) -> str:
+    """The whole FFmpeg graph: framing -> cuts (+ cold open) -> punch-in zoom -> captions -> progress bar,
+    and audio: the same cuts -> loudness -> optional ducked music. Outputs [v] and (with audio) [a]."""
+    segs, cold = edit["segments"], edit.get("cold")
+    g = [layout_chain(plan, v_main, "lay", out_w, out_h)]
+    n = len(segs)
+    g.append(f"[lay]split={n}" + "".join(f"[vs{i}]" for i in range(n)) if n > 1 else "[lay]null[vs0]")
+    if a_main:
+        g.append(f"[{a_main}]asplit={n}" + "".join(f"[as{i}]" for i in range(n)) if n > 1 else f"[{a_main}]anull[as0]")
+    parts = []
+    if cold and v_cold:
+        clen = cold[1] - cold[0]
+        g.append(layout_chain(plan, v_cold, "layc", out_w, out_h, shift=cold[0]))
+        g.append(f"[layc]trim=duration={clen:.3f},setpts=PTS-STARTPTS[vc]")
+        if a_main:
+            g.append(f"[{a_cold}]atrim=duration={clen:.3f},asetpts=PTS-STARTPTS[ac]")
+        parts.append(("vc", "ac"))
+    for i, (a, b) in enumerate(segs):
+        g.append(f"[vs{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[v{i}]")
+        if a_main:
+            g.append(f"[as{i}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        parts.append((f"v{i}", f"a{i}"))
+    if len(parts) > 1:
+        ins = "".join(f"[{v}][{a}]" if a_main else f"[{v}]" for v, a in parts)
+        g.append(f"{ins}concat=n={len(parts)}:v=1:a={1 if a_main else 0}[cv]" + ("[ca]" if a_main else ""))
+    else:
+        g.append(f"[{parts[0][0]}]null[cv]")
+        if a_main:
+            g.append(f"[{parts[0][1]}]anull[ca]")
+
+    chain = "[cv]"
+    if edit.get("zoom"):
+        z = zoom_expr(edit["zoom"], edit.get("zoom_start", 0), edit.get("zoom_toggles", []))
+        chain += (f"scale=w='ceil({out_w}*{z}/2)*2':h='ceil({out_h}*{z}/2)*2':eval=frame:flags=bicubic,"
+                  f"crop={out_w}:{out_h}:(iw-ow)/2:(ih-oh)*0.4,")
+    if ass_name:
+        chain += f"ass={ass_name}:fontsdir=fonts,"
+    if edit.get("bar"):
+        bar_h = max(6, round(out_h * 0.006))
+        g.append(f"color=c=0x{edit['bar'].lstrip('#')}:s={out_w}x{bar_h}:r=30[barsrc]")
+        g.append(chain + "null[pre]")
+        g.append(f"[pre][barsrc]overlay=x='-W+W*t/{max(0.5, edit['out_len']):.3f}':y=0:shortest=1,format=yuv420p[v]")
+    else:
+        g.append(chain + "format=yuv420p[v]")
+
+    if a_main:
+        norm = "loudnorm=I=-14:TP=-1.5:LRA=11," if edit.get("loudnorm", True) else ""
+        fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+        if music:
+            vol = edit.get("music_volume", 0.12)
+            fade_at = max(0.0, edit["out_len"] - 1.2)
+            g.append(f"[ca]{fmt},asplit=2[voice][key]")
+            g.append(f"[{music}]{fmt},volume={vol:.3f},afade=t=out:st={fade_at:.2f}:d=1.2[mus]")
+            g.append("[mus][key]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=350[duck]")
+            g.append(f"[voice][duck]amix=inputs=2:duration=first:normalize=0,{norm}{fmt}[a]")
+        else:
+            g.append(f"[ca]{norm}{fmt}[a]")
+    return ";".join(g)
+
+
+def _check_output(path: Path, dur: float, want_audio: bool) -> str:
+    """FFmpeg can finish "successfully" after a web stream silently ends early; catch that here."""
+    try:
+        info = probe(str(path))
+    except MediaError as exc:
+        return str(exc)
+    if not info["has_video"]:
+        return "the export came out without video"
+    if want_audio and not info["has_audio"]:
+        return "the export came out without sound"
+    if info["duration"] < min(dur * 0.9, dur - 0.5):
+        return f"the export stopped early ({info['duration']:.1f} s of {dur:.1f} s)"
+    return ""
+
+
+def render(*, video_src: str, audio_src: str | None, start: float, end: float, plan: dict,
+           ass_path: Path | None, out_path: Path, workdir: Path, headers: dict | None = None,
+           loudnorm: bool = True, resolution: str = "1080", quality: str = "balanced",
+           edit: dict | None = None, music_file: str | None = None, progress=lambda p, m: None) -> Path:
+    """`edit` (Reels boost) = {"segments": [(a, b)], "cold": (a, b)|None, "zoom": level, "zoom_start",
+    "zoom_toggles", "bar": "#rrggbb"|None, "music_volume", "out_len"}, times relative to `start`.
+    `audio_src`: None when the video has no sound; the same path as `video_src` when it carries the sound."""
+    require_ffmpeg()
+    edit = dict(edit or {})
+    edit.setdefault("segments", [(0.0, round(end - start, 3))])
+    span = max(b for _, b in edit["segments"])                 # source seconds actually needed
+    cold = edit.get("cold")
+    edit["out_len"] = dur = max(0.2, sum(b - a for a, b in edit["segments"]) + ((cold[1] - cold[0]) if cold else 0))
+    edit["loudnorm"] = loudnorm
+    fonts = workdir / "fonts"
+    if ass_path and not fonts.is_dir():
+        fonts.mkdir(parents=True, exist_ok=True)
+        for f in FONTS_DIR.glob("*.[ot]tf"):
+            shutil.copy2(f, fonts / f.name)
+    ass_name = None
+    if ass_path:
+        ass_name = ass_path.name
+        if ass_path.parent.resolve() != workdir.resolve():
+            shutil.copy2(ass_path, workdir / ass_name)
+
+    part = out_path.with_name(out_path.stem + ".part" + out_path.suffix)  # unfinished export
+    inputs: list[str] = []
+
+    def add(src: str, at: float, length: float, loop: bool = False) -> int:
+        inputs.extend(input_args(src, headers if src in (video_src, audio_src) else None))
+        if loop:
+            inputs.extend(["-stream_loop", "-1"])
+        else:
+            inputs.extend(["-ss", f"{max(0.0, at):.3f}", "-t", f"{length + 0.5:.3f}"])
+        inputs.extend(["-i", src])
+        return inputs.count("-i") - 1
+
+    separate_audio = bool(audio_src) and audio_src != video_src
+    iv = add(video_src, start, span)
+    a_main = None
+    if audio_src:
+        a_main = f"{add(audio_src, start, span)}:a" if separate_audio else f"{iv}:a"
+    v_cold = a_cold = None
+    if cold:
+        ic = add(video_src, start + cold[0], cold[1] - cold[0])
+        v_cold = f"{ic}:v"
+        if audio_src:
+            a_cold = f"{add(audio_src, start + cold[0], cold[1] - cold[0])}:a" if separate_audio else f"{ic}:a"
+    music = f"{add(music_file, 0, 0, loop=True)}:a" if music_file and audio_src else None
+    graph = build_graph(plan=plan, ass_name=ass_name, out_w=SIZES.get(str(resolution), SIZES["1080"])[0],
+                        out_h=SIZES.get(str(resolution), SIZES["1080"])[1], edit=edit, v_main=f"{iv}:v",
+                        a_main=a_main, v_cold=v_cold, a_cold=a_cold, music=music)
+
+    settings = load_settings()
+    cq, crf, maxrate = QUALITY.get(quality, QUALITY["balanced"])
+    bufsize = f"{int(float(maxrate[:-1]) * (1000 if maxrate.endswith('M') else 1)) * 3 // 2}K"
+    encoders = (["nvenc"] if settings.get("use_nvenc", True) and nvenc_available() else []) + ["x264"]
+    if headers:  # network source: a refused request (HTTP 403) is worth one more try with the same encoder
+        encoders = [e for enc in encoders for e in (enc, enc)]
+    last_err = ""
+    for i, enc in enumerate(encoders):
+        if i and encoders[i - 1] == enc and "403" not in last_err:
+            continue  # the repeat is only for network refusals
+        cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+               *inputs, "-filter_complex", graph, "-map", "[v]", *(["-map", "[a]"] if a_main else []),
+               "-t", f"{dur:.3f}"]
+        if enc == "nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", maxrate, "-bufsize", bufsize, "-profile:v", "high",
+                    "-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-maxrate", maxrate,
+                    "-bufsize", bufsize, "-profile:v", "high", "-threads", "4"]
+        cmd += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", str(part)]
+        progress(0, f"Rendering ({'GPU NVENC' if enc == 'nvenc' else 'CPU x264'})...")
+        proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=_NO_WINDOW, text=True, encoding="utf-8", errors="replace")
+        try:
+            for line in proc.stdout:
+                if line.startswith(("out_time_us=", "out_time_ms=")):
+                    try:
+                        t = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        continue
+                    progress(min(99.0, 100 * t / dur), None)  # raises if the user cancelled
+            err = proc.stderr.read()
+            proc.wait()
+        except BaseException:
+            proc.kill()  # cancelled: don't leave FFmpeg running
+            proc.wait()
+            part.unlink(missing_ok=True)
+            raise
+        if proc.returncode == 0 and part.is_file() and part.stat().st_size > 1000:
+            problem = _check_output(part, dur, want_audio=separate_audio)
+            if not problem:
+                part.replace(out_path)  # only finished, checked files get the real name
+                return out_path
+            err = f"{problem} (HTTP 403 suspected: a web stream stopped early)" if headers else problem
+        last_err = err.strip()[-1200:]
+        log.warning("Render with %s failed: %s", enc, last_err)
+        part.unlink(missing_ok=True)
+    raise MediaError(f"Render failed: {last_err}")
+
+
+def save_cover(video: Path, out: Path, at: float) -> Path | None:
+    """A JPG frame of the finished clip (with its top text and captions) to use as the Reel cover."""
+    res = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, at):.2f}",
+                          "-i", str(video), "-frames:v", "1", "-q:v", "3", str(out)],
+                         capture_output=True, creationflags=_NO_WINDOW)
+    return out if res.returncode == 0 and out.is_file() else None

@@ -1,0 +1,545 @@
+"""Projects: one source video + its transcript, scene cuts and suggested clips, saved as JSON on disk.
+Also holds the analyse / render pipelines that run as background jobs."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from app import highlights, languages_ai, options as optmod, reels, reframe, youtube
+from app.captions import build_ass, lines_for_editing, lines_from_edits
+from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS
+from app.jobs import JobContext
+from app.language import build_sentences, group_caption_lines, has_devanagari, transliterate_devanagari
+from app.media import MediaError, detect_scenes, find_silences, probe
+from app.render import render, save_cover
+from app.transcribe import transcribe
+
+log = logging.getLogger("flamingo")
+_lock = threading.RLock()
+
+LANGUAGES, SCRIPTS, LAYOUTS = optmod.LANGUAGES, optmod.SCRIPTS, optmod.LAYOUTS
+
+
+class ProjectError(ValueError):
+    pass
+
+
+# --------------------------------------------------------------------------- storage
+
+def _dir(pid: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{10}", pid or ""):
+        raise ProjectError("Invalid project id")
+    return PROJECTS_DIR / pid
+
+
+def load(pid: str) -> dict:
+    path = _dir(pid) / "project.json"
+    if not path.is_file():
+        raise ProjectError("Project not found")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save(project: dict) -> dict:
+    with _lock:
+        d = _dir(project["id"])
+        d.mkdir(parents=True, exist_ok=True)
+        project["updated"] = time.time()
+        tmp = d / "project.json.tmp"
+        tmp.write_text(json.dumps(project, ensure_ascii=False, indent=1), encoding="utf-8")
+        for attempt in range(20):
+            try:
+                tmp.replace(d / "project.json")
+                break
+            except PermissionError:  # Windows: another program (antivirus, a reader) has it open for a moment
+                if attempt == 19:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    return project
+
+
+def load_words(pid: str) -> list[dict]:
+    path = _dir(pid) / "words.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def list_projects() -> list[dict]:
+    out = []
+    for p in PROJECTS_DIR.glob("*/project.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        out.append({k: d.get(k) for k in ("id", "title", "status", "created", "updated", "error")}
+                   | {"clips": len(d.get("clips", [])), "kind": d["source"]["kind"],
+                      "duration": d["source"].get("duration", 0)})
+    return sorted(out, key=lambda x: x.get("updated") or 0, reverse=True)
+
+
+def delete(pid: str) -> None:
+    shutil.rmtree(_dir(pid), ignore_errors=True)
+
+
+def update_clip(pid: str, clip_id: str, changes: dict) -> dict:
+    with _lock:
+        project = load(pid)
+        clip = _find_clip(project, clip_id)
+        dur = project["source"].get("duration") or 1e9
+        if "start" in changes or "end" in changes:
+            start = float(changes.get("start", clip["start"]))
+            end = float(changes.get("end", clip["end"]))
+            start, end = max(0.0, start), min(dur, end)
+            if end - start < 1.0:
+                raise ProjectError("A clip must be at least 1 second long")
+            if end - start > 300:
+                raise ProjectError("A clip can be at most 5 minutes long")
+            if (start, end) != (clip["start"], clip["end"]):
+                clip["captions"] = {}  # timings changed: regenerate caption lines
+                clip.pop("plan_cache", None)
+                clip.pop("extras", None)
+            clip["start"], clip["end"] = round(start, 2), round(end, 2)
+        for key in ("title", "hook"):
+            if key in changes:
+                clip[key] = str(changes[key])[:150]
+        if "selected" in changes:
+            clip["selected"] = bool(changes["selected"])
+        save(project)
+        return clip
+
+
+def _find_clip(project: dict, clip_id: str) -> dict:
+    for c in project.get("clips", []):
+        if c["id"] == clip_id:
+            return c
+    raise ProjectError("Clip not found")
+
+
+# --------------------------------------------------------------------------- create
+
+def create(source: str, options: dict) -> dict:
+    source = (source or "").strip().strip('"')
+    if not source:
+        raise ProjectError("Paste a YouTube link or a video file path")
+    opts = normalise_options(options)
+    pid = uuid.uuid4().hex[:10]
+    if re.match(r"^https?://", source, re.I):
+        meta = youtube.info(source)
+        src = {"kind": "url", "url": meta["webpage_url"], "video_id": meta["id"], "duration": meta["duration"],
+               "width": meta["width"], "height": meta["height"], "thumbnail": meta["thumbnail"],
+               "is_youtube": "youtube.com" in meta["webpage_url"] or "youtu.be" in meta["webpage_url"]}
+        title = meta["title"]
+        if meta["duration"] and meta["duration"] > 4 * 3600:
+            raise ProjectError("Videos longer than 4 hours aren't supported")
+    else:
+        path = Path(source)
+        if not path.is_file():
+            raise ProjectError("File not found. Check the path.")
+        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            raise ProjectError(f"Unsupported file type {path.suffix}")
+        info = probe(str(path))
+        if not info["has_audio"]:
+            raise ProjectError("This video has no audio track, so there's nothing to transcribe.")
+        st = path.stat()
+        src = {"kind": "file", "path": str(path.resolve()), "duration": info["duration"], "width": info["width"],
+               "height": info["height"], "fps": info["fps"], "size": st.st_size, "mtime": int(st.st_mtime)}
+        title = path.stem
+    project = {"id": pid, "title": title, "created": time.time(), "status": "new", "error": None,
+               "source": src, "options": opts, "clips": [], "scenes": [], "sentences": []}
+    return save(project)
+
+
+def normalise_options(o: dict) -> dict:
+    return optmod.normalise(o)
+
+
+def source_id(project: dict) -> str:
+    s = project["source"]
+    return f"url:{s['video_id']}" if s["kind"] == "url" else f"file:{s['path']}:{s['size']}:{s['mtime']}"
+
+
+# --------------------------------------------------------------------------- analyse
+
+def analyse(ctx: JobContext, pid: str) -> dict:
+    project = load(pid)
+    project.update(status="analyzing", error=None)
+    save(project)
+    work = _dir(pid) / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    src = project["source"]
+    opts = project["options"]
+    try:
+        # 1) audio, then scene cuts in the background while the speech is transcribed
+        if src["kind"] == "url":
+            ctx.progress(2, "Fetching the audio track only (no full video download)...")
+            audio = str(youtube.download_audio(src["url"], work, lambda p, m: ctx.progress(2 + p * 0.2, m)))
+        else:
+            audio = src["path"]
+        found: dict = {}
+
+        def scan_scenes() -> None:
+            try:
+                if src["kind"] == "url":  # a tiny 240p stream is plenty for spotting cuts
+                    scan = youtube.stream_urls(src["url"], "scan")
+                    found["cuts"] = detect_scenes(scan["video"], duration=src["duration"], headers=scan.get("headers"))
+                else:
+                    found["cuts"] = detect_scenes(src["path"], duration=src["duration"])
+            except Exception as exc:  # noqa: BLE001 - cuts only refine clip edges; never fail the analysis
+                log.warning("Scene scan skipped: %s", exc)
+
+        scanner = threading.Thread(target=scan_scenes, name=f"scenes-{pid}", daemon=True)
+        scanner.start()
+        ctx.check_cancel()
+
+        # 2) transcription
+        ctx.progress(25, "Transcribing speech (finding scene cuts alongside)...")
+        result = transcribe(audio, source_id(project), opts["language"], work,
+                            lambda p, m: ctx.progress(25 + p * 0.45, m))
+        ctx.progress(70, "Finishing the scene scan...")
+        scanner.join()
+        scenes = found.get("cuts", [])
+        words = result["words"]
+        lang = opts["language"] if opts["language"] != "auto" else result["language"]
+        if lang not in ("en", "hi", "hinglish"):
+            lang = "hi" if has_devanagari(" ".join(w["w"] for w in words[:200])) else "en"
+        (_dir(pid) / "words.json").write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+        sentences = build_sentences(words)
+        ctx.check_cancel()
+
+        # 3) highlights
+        clips, method = highlights.pick_clips(
+            sentences, scenes, src.get("duration") or words[-1]["e"], min_len=opts["min_len"],
+            max_len=opts["max_len"], max_clips=opts["max_clips"], language=lang, script=opts["script"],
+            focus=opts["focus"],
+            progress=lambda p, m: ctx.progress(72 + p * 0.26, m))
+        for s in sentences:
+            s.pop("_tok", None)  # scorer cache, not worth saving
+        for c in clips:
+            c.update(selected=True, captions={}, render=None)
+        if resolve_script({"options": opts, "language": lang}) == "roman":
+            romanise_titles(clips)  # titles from the offline picker come straight from the Devanagari transcript
+        if src["kind"] == "url":  # keep the audio track: exports read it locally (steadier than YouTube)
+            _keep_audio(pid, Path(audio))
+        project.update(status="ready", scenes=scenes, sentences=sentences, clips=clips, language=lang,
+                       engine=result["engine"], method=method, error=None,
+                       analysed_with={k: opts[k] for k in sorted(optmod.ANALYSE_KEYS)})
+        save(project)
+        ctx.progress(100, f"Found {len(clips)} clips")
+        return {"project_id": pid, "clips": len(clips)}
+    except BaseException as exc:
+        project = load(pid)
+        project.update(status="error" if isinstance(exc, Exception) else "new",
+                       error=str(exc) if isinstance(exc, Exception) else None)
+        save(project)
+        raise
+    finally:
+        for f in work.glob("source_audio.*"):
+            f.unlink(missing_ok=True)
+
+
+def _keep_audio(pid: str, downloaded: Path) -> None:
+    for f in _dir(pid).glob("audio.*"):
+        f.unlink(missing_ok=True)
+    if downloaded.is_file():
+        downloaded.replace(_dir(pid) / f"audio{downloaded.suffix}")
+
+
+def _local_audio(pid: str, url: str, ctx) -> str | None:
+    """The project's saved audio track; fetched again (once) for projects analysed before it was kept."""
+    found = sorted(_dir(pid).glob("audio.*"))
+    if found:
+        return str(found[0])
+    work = _dir(pid) / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        ctx.progress(8, "Fetching the audio track (once per video)...")
+        _keep_audio(pid, youtube.download_audio(url, work))
+    except youtube.YouTubeError as exc:
+        log.warning("Audio download for export failed, streaming it instead: %s", exc)
+        return None
+    found = sorted(_dir(pid).glob("audio.*"))
+    return str(found[0]) if found else None
+
+
+# --------------------------------------------------------------------------- captions
+
+def romanise_titles(clips: list[dict]) -> None:
+    """Write clip titles and hooks in Roman Hinglish (one AI call for all of them)."""
+    texts = [c.get(k) or "" for c in clips for k in ("title", "hook")]
+    if any(has_devanagari(t) for t in texts):
+        conv = languages_ai.roman_texts(texts)
+        for i, c in enumerate(clips):
+            c["title"], c["hook"] = conv[2 * i][:150], conv[2 * i + 1][:150]
+
+
+def resolve_script(project: dict, script: str | None = None) -> str:
+    script = script or project["options"].get("script", "auto")
+    if script != "auto":
+        return script
+    lang = project.get("language", "en")
+    return {"hinglish": "roman", "hi": "devanagari"}.get(lang, "original")
+
+
+def caption_lines(project: dict, clip: dict, script: str | None = None, words_all: list[dict] | None = None) -> list[dict]:
+    """Caption lines [{s, e, text}] (clip-relative) for a script; generated once and cached on the clip."""
+    script = resolve_script(project, script)
+    cached = (clip.get("captions") or {}).get(script)
+    if cached:
+        return cached
+    words_all = words_all if words_all is not None else load_words(project["id"])
+    a, b = clip["start"], clip["end"]
+    words = [{"w": w["w"], "s": round(max(0.0, w["s"] - a), 3), "e": round(min(b, w["e"]) - a, 3)}
+             for w in words_all if w["e"] > a + 0.05 and w["s"] < b - 0.05]
+    o = normalise_options(project["options"])
+    if script == "roman":
+        words = languages_ai.to_roman(words)
+    if script == "english":
+        groups = group_caption_lines(words, max_words=5, max_chars=34)
+        texts = languages_ai.translate_lines(groups)
+        if texts is None:
+            raise ProjectError("English translation needs a Gemini key or an OpenAI-compatible model in Settings")
+        lines = [{"s": g[0]["s"], "e": g[-1]["e"], "text": t, "translated": True} for g, t in zip(groups, texts) if g]
+    else:
+        lines = lines_for_editing(words, o["style"], o["words_per_line"])
+    clip.setdefault("captions", {})[script] = lines
+    return lines
+
+
+def set_caption_lines(pid: str, clip_id: str, script: str, lines: list[dict]) -> list[dict]:
+    with _lock:
+        project = load(pid)
+        clip = _find_clip(project, clip_id)
+        script = resolve_script(project, script)
+        clean = []
+        for ln in lines:
+            try:
+                s, e = float(ln["s"]), float(ln["e"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if e > s:
+                item = {"s": round(s, 3), "e": round(e, 3), "text": str(ln.get("text", ""))[:200]}
+                if ln.get("translated"):
+                    item["translated"] = True
+                if ln.get("edited") or str(ln.get("text", "")).split() != [w.get("w") for w in ln.get("words") or []
+                                                                            if isinstance(w, dict)]:
+                    item["edited"] = True
+                if isinstance(ln.get("words"), list):
+                    item["words"] = [{"w": str(w.get("w", "")), "s": float(w.get("s", s)), "e": float(w.get("e", e))}
+                                     for w in ln["words"] if isinstance(w, dict)]
+                clean.append(item)
+        clip.setdefault("captions", {})[script] = clean
+        save(project)
+        return clean
+
+
+# --------------------------------------------------------------------------- render
+
+def _slug(text: str, n: int = 40) -> str:
+    """ASCII file name part (Devanagari titles are transliterated so files share easily)."""
+    text = transliterate_devanagari(text)
+    text = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
+    return (text[:n] or "clip").rstrip("_")
+
+
+def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None = None) -> dict:
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    opts = normalise_options(dict(project["options"], **{k: v for k, v in (overrides or {}).items() if v is not None}))
+    src = project["source"]
+    work = _dir(pid) / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    clip_len = clip["end"] - clip["start"]
+
+    ctx.progress(2, "Preparing captions...")
+    script = resolve_script(project, opts["script"])
+    hook = ""
+    if opts["top_text"] != "off":
+        if opts["top_source"] == "title":
+            hook = clip.get("title") or ""
+        else:
+            hook = clip.get("hook") or clip.get("title") or ""
+    if script == "roman" and has_devanagari(hook):  # top text follows the caption script
+        hook = languages_ai.roman_texts([hook])[0]
+    ass = work / f"{clip_id}.ass"
+
+    # Reels edit: which parts of the clip play, and in what order (cold open first, pauses cut out)
+    a0, b0 = clip["start"], clip["end"]
+    src_words = [{"w": w["w"], "s": round(max(0.0, w["s"] - a0), 3), "e": round(min(b0, w["e"]) - a0, 3)}
+                 for w in load_words(pid) if w["e"] > a0 + 0.05 and w["s"] < b0 - 0.05]
+    extras = {"cold": None, "keys": []}
+    if src_words and (opts["cold_open"] or (opts["keyword_pop"] and opts["captions"])):
+        extras = _clip_extras(pid, clip, src_words, project.get("sentences", []), ctx)
+    silences = None
+    if src_words and (opts["trim_silence"] != "off" or opts["tight_end"] or opts["cold_open"]):
+        sound = _local_audio(pid, src["url"], ctx) if src["kind"] == "url" else src["path"]
+        if sound:
+            try:
+                silences = find_silences(sound, a0, clip_len)
+            except MediaError as exc:
+                log.warning("Pause detection skipped: %s", exc)
+    segments = reels.keep_segments(src_words, clip_len, reels.GAPS[opts["trim_silence"]], opts["tight_end"], silences)
+    cold = tuple(extras["cold"]) if opts["cold_open"] and extras.get("cold") else None
+    if cold and silences:
+        cold = reels.snap_span(cold, silences)
+    timeline, out_len = reels.build_timeline(segments, cold)
+
+    if opts["captions"]:
+        lines = caption_lines(project, clip, script)
+        with _lock:  # persist generated caption cache without clobbering concurrent edits
+            fresh = load(pid)
+            _find_clip(fresh, clip_id).setdefault("captions", {}).setdefault(script, lines)
+            save(fresh)
+        translated = any(ln.get("translated") for ln in lines)
+        word_lines = lines_from_edits(lines)
+        words = [w for ln in word_lines for w in ln]
+        if not translated and not any(ln.get("edited") for ln in lines):
+            word_lines = None  # untouched captions: regroup with the current words-per-line setting
+        line_texts = [ln["text"] for ln in lines if ln["text"].split()] if translated else None
+        if opts["keyword_pop"] and not translated:
+            words = reels.mark_keywords(words, extras.get("keys", []))
+            if word_lines is not None:
+                word_lines = [reels.mark_keywords(ln, extras.get("keys", [])) for ln in word_lines]
+        words = reels.map_words(words, timeline)
+        if word_lines is not None:
+            word_lines, line_texts = reels.map_lines(word_lines, timeline, line_texts)
+    else:
+        words, word_lines, line_texts = [], [], None
+    build_ass(words, ass, clip_len=out_len, style=opts["style"],
+              hook=hook, hook_seconds=out_len if opts["top_text"] == "always" else opts["hook_seconds"],
+              line_texts=line_texts, lines=word_lines, size_pct=opts["caption_size"], pos_pct=opts["caption_pos"],
+              words_per_line=opts["words_per_line"], uppercase=opts["uppercase"], highlight=opts["highlight"],
+              show_captions=opts["captions"], keyword_colour=opts["keyword_colour"] if opts["keyword_pop"] else None)
+    zoom_start, zoom_toggles = reels.zoom_plan(timeline, reels.map_words(src_words, timeline))
+    edit = {"segments": segments, "cold": cold, "zoom": reels.ZOOMS[opts["punch_zoom"]], "zoom_start": zoom_start,
+            "zoom_toggles": zoom_toggles, "bar": opts["highlight"] if opts["progress_bar"] else None,
+            "music_volume": opts["music_volume"] / 100}
+    music = _music_path(opts["music_file"])
+
+    ctx.progress(8, "Finding faces for 9:16 framing...")
+    headers = None
+    if src["kind"] == "url":
+        urls = youtube.stream_urls(src["url"], "render")
+        video_src, audio_src, headers = urls["video"], urls["audio"], urls.get("headers")
+        audio_src = _local_audio(pid, src["url"], ctx) or audio_src
+        w, h = urls["width"] or src.get("width", 0), urls["height"] or src.get("height", 0)
+    else:
+        video_src = audio_src = src["path"]
+        w, h = src["width"], src["height"]
+    # Face tracking is the slow part; reuse it when only captions / output settings changed.
+    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h]
+    cached = clip.get("plan_cache") or {}
+    if cached.get("key") == plan_key:
+        plan = cached["plan"]
+        ctx.progress(12, "Reusing face framing from the last export...")
+    else:
+        face_src, face_headers = video_src, headers
+        if src["kind"] == "url" and opts["layout"] in ("auto", "face"):
+            try:  # a 360p stream is plenty for face tracking and much lighter to decode
+                small = youtube.stream_urls(src["url"], "faces")
+                if small["width"] and small["height"] and abs(small["width"] / small["height"] - w / max(1, h)) < 0.05:
+                    face_src, face_headers = small["video"], small.get("headers")
+            except youtube.YouTubeError as exc:
+                log.info("Small stream for face tracking unavailable: %s", exc)
+        plan = reframe.plan(face_src, clip["start"], clip["end"], w, h, project.get("scenes", []), opts["layout"],
+                            headers=face_headers, tracking=opts["tracking"])
+    ctx.check_cancel()
+
+    out_dir = EXPORTS_DIR / pid
+    out_dir.mkdir(parents=True, exist_ok=True)
+    index = next(i for i, c in enumerate(project["clips"]) if c["id"] == clip_id) + 1
+    out = out_dir / f"{index:02d}_{_slug(clip.get('title') or 'clip')}_{clip_id}.mp4"
+    render(video_src=video_src, audio_src=audio_src, start=clip["start"], end=clip["end"], plan=plan,
+           ass_path=ass, out_path=out, workdir=work, headers=headers, loudnorm=opts["loudnorm"],
+           resolution=opts["resolution"], quality=opts["quality"], edit=edit, music_file=music,
+           progress=lambda p, m: ctx.progress(15 + p * 0.85, m))
+    cover = None
+    if opts["cover"]:
+        cover = save_cover(out, out.with_suffix(".jpg"), at=min(1.2, out_len / 2))
+    else:
+        out.with_suffix(".jpg").unlink(missing_ok=True)
+
+    with _lock:
+        project = load(pid)
+        c = _find_clip(project, clip_id)
+        c["plan_cache"] = {"key": plan_key, "plan": plan}
+        old = (c.get("render") or {}).get("file")
+        if old and old != out.name:  # renamed clip: don't leave the previous export lying around
+            (out_dir / Path(old).name).unlink(missing_ok=True)
+            (out_dir / Path(old).name).with_suffix(".jpg").unlink(missing_ok=True)
+        c["render"] = {"file": out.name, "url": f"/exports/{pid}/{out.name}", "at": time.time(),
+                       "layout": plan.get("layout"), "script": script if opts["captions"] else "none",
+                       "style": opts["style"], "resolution": opts["resolution"],
+                       "size_mb": round(out.stat().st_size / 1048576, 2), "seconds": out_len,
+                       "cold_open": bool(cold), "cuts": len(segments) - 1,
+                       "cover": f"/exports/{pid}/{cover.name}" if cover else None}
+        save(project)
+    ctx.progress(100, f"Exported {out.name}")
+    return c["render"]
+
+
+def _clip_extras(pid: str, clip: dict, words: list[dict], sentences: list[dict], ctx) -> dict:
+    """Cold-open line + key words for a clip (AI, cached until the clip's timing changes)."""
+    key = [clip["start"], clip["end"]]
+    cached = clip.get("extras") or {}
+    if cached.get("key") == key:
+        return cached
+    ctx.progress(5, "Picking the cold-open line and key words...")
+    a0, b0 = clip["start"], clip["end"]
+    rel = [{"s": s["s"] - a0, "e": s["e"] - a0, "text": s["text"]} for s in sentences if s["s"] >= a0 and s["e"] <= b0]
+    extras = {**reels.pick_extras(words, b0 - a0, rel), "key": key}
+    with _lock:
+        fresh = load(pid)
+        _find_clip(fresh, clip["id"])["extras"] = extras
+        save(fresh)
+    return extras
+
+
+MUSIC_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac"}
+
+
+def _music_path(raw: str) -> str | None:
+    path = (raw or "").strip().strip('"').strip("'")
+    if not path:
+        return None
+    p = Path(path)
+    if p.suffix.lower() in MUSIC_EXTENSIONS and p.is_file():
+        return str(p)
+    log.warning("Background music skipped: %s is not an audio file on this PC", path)
+    return None
+
+
+# --------------------------------------------------------------------------- manual clips
+
+def add_clip(pid: str, start: float, end: float, title: str = "") -> dict:
+    """A clip the user marks by hand (any range of the video)."""
+    with _lock:
+        project = load(pid)
+        if project.get("status") != "ready":
+            raise ProjectError("Wait until the analysis has finished")
+        dur = project["source"].get("duration") or 1e9
+        start, end = max(0.0, float(start)), min(dur, float(end))
+        if end - start < 1.0:
+            raise ProjectError("A clip must be at least 1 second long")
+        if end - start > 300:
+            raise ProjectError("A clip can be at most 5 minutes long")
+        words = [w for w in load_words(pid) if w["e"] > start and w["s"] < end]
+        text = " ".join(w["w"] for w in words)
+        clip = {"id": uuid.uuid4().hex[:8], "start": round(start, 2), "end": round(end, 2), "s0": None, "s1": None,
+                "title": (title or highlights._auto_title(text) if text else title or "My clip")[:150],
+                "hook": "", "score": 0, "reason": "Added by you", "source": "manual", "text": text,
+                "selected": True, "captions": {}, "render": None}
+        project["clips"].append(clip)
+        save(project)
+        return clip
+
+
+def delete_clip(pid: str, clip_id: str) -> None:
+    with _lock:
+        project = load(pid)
+        _find_clip(project, clip_id)
+        project["clips"] = [c for c in project["clips"] if c["id"] != clip_id]
+        save(project)

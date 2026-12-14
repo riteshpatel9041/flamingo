@@ -1,0 +1,326 @@
+from pathlib import Path
+
+from app import highlights, llm
+from app.captions import build_ass, lines_for_editing, lines_from_edits
+from app.language import (build_sentences, group_caption_lines, has_devanagari, merge_punctuation,
+                          transliterate_devanagari)
+from app.reframe import crop_x_expr
+from app.render import video_filter
+
+
+def W(text, s, e):
+    return {"w": text, "s": s, "e": e}
+
+
+def test_merge_punctuation_aligns_tokens():
+    words = [W("hello", 0, .4), W("world", .5, .9), W("how", 1.0, 1.2), W("are", 1.2, 1.4), W("you", 1.4, 1.6)]
+    segs = [{"s": 0, "e": .95, "text": "Hello, world."}, {"s": 1.0, "e": 1.7, "text": "How are you?"}]
+    out = merge_punctuation(words, segs)
+    assert [w["w"] for w in out] == ["Hello,", "world.", "How", "are", "you?"]
+
+
+def test_sentences_split_on_punctuation_pause_and_hindi_danda():
+    words = [W("नमस्ते", 0, .5), W("दोस्तों।", .5, 1), W("आज", 1.1, 1.3), W("बात", 1.3, 1.6),
+             W("next", 3.0, 3.3), W("part", 3.3, 3.6)]
+    sents = build_sentences(words)
+    assert [s["text"] for s in sents] == ["नमस्ते दोस्तों।", "आज बात", "next part"]
+    assert sents[1]["w0"] == 2 and sents[1]["w1"] == 4
+
+
+def test_transliteration_common_words():
+    out = transliterate_devanagari("आज हम बात करेंगे")
+    assert out.split()[0] == "aaj"
+    assert out.split()[1] == "ham"
+    assert out.split()[2] == "baat"
+    assert not has_devanagari(transliterate_devanagari("क्या आप जानते हैं?"))
+    assert transliterate_devanagari("hello") == "hello"
+
+
+def test_caption_lines_are_short():
+    words = [W(f"w{i}", i * .3, i * .3 + .25) for i in range(20)]
+    lines = group_caption_lines(words, max_words=3, max_chars=18)
+    assert all(1 <= len(l) <= 4 for l in lines)
+    assert sum(len(l) for l in lines) == 20
+
+
+def test_edit_roundtrip_keeps_exact_timings_when_unchanged():
+    words = [W("one", 0, .3), W("two", .3, .6), W("three", .7, 1.0)]
+    lines = lines_for_editing(words, "karaoke")
+    again = lines_from_edits(lines)
+    assert [w for l in again for w in l] == words
+    lines[0]["text"] = "uno dos"
+    edited = lines_from_edits(lines)
+    assert [w["w"] for w in edited[0]] == ["uno", "dos"]
+
+
+def test_ass_has_highlight_hook_and_devanagari_font(tmp_path: Path):
+    words = [W("नमस्ते", 0, .5), W("दोस्तों", .5, 1.0), W("आज", 1.1, 1.3)]
+    out = build_ass(words, tmp_path / "a.ass", clip_len=3, style="karaoke", hook="बड़ा राज़")
+    text = out.read_text(encoding="utf-8")
+    assert "Dialogue:" in text and "\\c&H0000E5FF&" in text
+    assert "Nirmala UI" in text or "Noto Sans Devanagari" in text
+    assert ",Hook,," in text
+
+
+def test_heuristic_picks_non_overlapping_clips():
+    sents = []
+    t = 0.0
+    for i in range(60):
+        txt = "Why is this the biggest mistake?" if i % 10 == 0 else "This is a normal sentence about things."
+        sents.append({"i": i, "s": t, "e": t + 4.5, "text": txt, "w0": 0, "w1": 0})
+        t += 5
+    clips, method = highlights.pick_clips(sents, [], t, min_len=15, max_len=35, max_clips=4)
+    assert method == "heuristic" and len(clips) == 4
+    spans = sorted((c["start"], c["end"]) for c in clips)
+    assert all(a[1] <= b[0] + 0.01 for a, b in zip(spans, spans[1:]))
+    assert all(15 <= c["end"] - c["start"] <= 36 for c in clips)
+
+
+def test_short_video_still_gets_a_clip():
+    sents = [{"i": 0, "s": 0, "e": 4, "text": "Hello there.", "w0": 0, "w1": 2}]
+    clips, _ = highlights.pick_clips(sents, [], 5, min_len=30, max_len=60, max_clips=3)
+    assert len(clips) == 1
+
+
+def test_crop_expression_and_filters():
+    expr = crop_x_expr([(0, 2, 100, 100), (2, 4, 100, 300), (4, 6, 500, 500)])
+    assert expr.startswith("if(lt(t,2.000),100.0,") and "500.0" in expr
+    vf = video_filter({"layout": "crop", "crop_w": 608, "crop_h": 1080, "pieces": [(0, 5, 10, 10)]}, "c.ass")
+    assert "crop=w=608" in vf and "ass=c.ass:fontsdir=fonts" in vf and vf.endswith("[v]")
+    assert "boxblur" in video_filter({"layout": "fit"}, None)
+
+
+def test_parse_json_tolerates_fences_and_think():
+    assert llm.parse_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert llm.parse_json('<think>hmm</think> sure: {"clips": []} ok') == {"clips": []}
+
+
+def test_neighbouring_clips_never_overlap():
+    from app import highlights
+    # back-to-back sentences with tiny gaps
+    sents, t = [], 0.0
+    for i in range(40):
+        sents.append({"i": i, "s": t, "e": t + 4.0, "text": f"why is this the biggest secret number {i}?", "w0": 0, "w1": 0})
+        t += 4.05
+    clips, _ = highlights.pick_clips(sents, [], t, min_len=15, max_len=35, max_clips=6, language="en", script="auto")
+    spans = sorted((c["start"], c["end"]) for c in clips)
+    assert all(a_end <= b_start for (_, a_end), (b_start, _) in zip(spans, spans[1:]))
+
+
+def test_options_normalise_clamps_and_migrates():
+    from app import options
+    o = options.normalise({"length": "long", "max_clips": 999, "caption_size": "abc", "highlight": "red",
+                           "style": "neon", "focus": "  funny   bits ", "hook": "false", "junk": 1})
+    assert (o["min_len"], o["max_len"]) == (55, 90)
+    assert o["max_clips"] == 30 and o["caption_size"] == 115 and o["top_text"] == "off"
+    assert o["highlight"] == "#33ff66" and o["style"] == "neon" and o["focus"] == "funny bits"
+    assert "junk" not in o and set(o) == set(options.DEFAULTS)
+    o = options.normalise({"min_len": 70, "max_len": 20})
+    assert o["min_len"] < o["max_len"] and o["max_len"] - o["min_len"] >= 5
+    assert options.ass_colour("#ffe500") == "&H0000E5FF"
+
+
+def test_caption_options_change_the_ass(tmp_path):
+    words = [{"w": w, "s": i * 0.4, "e": i * 0.4 + 0.35} for i, w in enumerate("one two three four five six".split())]
+    out = build_ass(words, tmp_path / "a.ass", clip_len=3, style="karaoke", size_pct=150, pos_pct=50,
+                    words_per_line=2, uppercase="off", highlight="#ff0000", hook="Hi", hook_seconds=5)
+    text = out.read_text(encoding="utf-8")
+    assert ",120,&H00FFFFFF" in text          # 80 * 150%
+    assert ",70,70,960,1" in text             # 50% of 1920
+    assert "&H000000FF&" in text and "ONE" not in text
+    assert "0:00:05.00,Hook" in text or "0:00:03.00,Hook" in text
+    dialogues = [l for l in text.splitlines() if l.startswith("Dialogue: 0")]
+    assert all(len(l.split(",,")[-1].replace("{", " ").split()) for l in dialogues)
+    none = build_ass(words, tmp_path / "b.ass", clip_len=3, show_captions=False, hook="")
+    assert "Dialogue" not in none.read_text(encoding="utf-8")
+
+
+def test_focus_text_steers_the_offline_picker():
+    sents, t = [], 0.0
+    for i in range(60):
+        txt = "We talked about cricket and the final match today." if 30 <= i < 36 else "This is a normal sentence about things."
+        sents.append({"i": i, "s": t, "e": t + 4.5, "text": txt, "w0": 0, "w1": 0})
+        t += 5
+    clips, _ = highlights.pick_clips(sents, [], t, min_len=15, max_len=35, max_clips=1, focus="cricket match")
+    assert 140 <= clips[0]["start"] <= 185
+
+
+def test_output_size_in_filter():
+    vf = video_filter({"layout": "fit"}, None, 720, 1280)
+    assert "scale=720:1280" in vf and "1080" not in vf
+
+
+def test_web_inputs_are_read_in_chunks_local_files_are_not():
+    from app.media import input_args
+    assert input_args(r"C:\videos\a.mp4", {"User-Agent": "x"}) == []
+    web = input_args("https://example.com/v", {"User-Agent": "x"})
+    assert "-headers" in web and "-reconnect" in web
+    if "-request_size" in web:  # FFmpeg 8+: bounded ranges dodge YouTube's throttling
+        assert web[web.index("-request_size") + 1] == str(4 << 20)
+
+
+def _ffmpeg(*args):
+    import subprocess
+    from app.config import FFMPEG
+    subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *map(str, args)], check=True)
+
+
+def test_export_check_catches_missing_sound_and_short_files(tmp_path):
+    import pytest
+    from app.config import FFMPEG
+    from app.render import _check_output
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    av, silent = tmp_path / "av.mp4", tmp_path / "v.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=64x64:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", av)
+    _ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=64x64:d=2", silent)
+    assert _check_output(av, 2.0, want_audio=True) == ""
+    assert "without sound" in _check_output(silent, 2.0, want_audio=True)
+    assert _check_output(silent, 2.0, want_audio=False) == ""
+    assert "stopped early" in _check_output(av, 10.0, want_audio=True)
+
+
+def test_cancelled_export_stops_ffmpeg(tmp_path):
+    import pytest
+    from app.config import FFMPEG
+    from app.render import render
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    src = tmp_path / "src.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:d=20", "-f", "lavfi", "-i", "sine=d=20", "-shortest", src)
+
+    class Stop(BaseException):
+        pass
+
+    def progress(p, m):
+        if p > 0:
+            raise Stop
+
+    out = tmp_path / "out.mp4"
+    with pytest.raises(Stop):
+        render(video_src=str(src), audio_src=str(src), start=0, end=20, plan={"layout": "fit"}, ass_path=None,
+               out_path=out, workdir=tmp_path, progress=progress)
+    assert not out.exists()
+
+
+def test_hinglish_default_keeps_english_videos_english(monkeypatch):
+    from app import languages_ai, options
+    assert options.DEFAULTS["script"] == "roman"
+    assert "English" in highlights._script_instruction("en", "roman")
+    assert "Hinglish" in highlights._script_instruction("hi", "roman")
+    assert languages_ai.roman_texts(["Big money tips", ""]) == ["Big money tips", ""]
+    monkeypatch.setattr(llm, "available", lambda: [])  # offline: rule-based transliteration
+    title, hook = languages_ai.roman_texts(["यूरोप का सच", "नमस्ते दोस्तों"])
+    assert title and hook and not has_devanagari(title + hook)
+
+
+def test_quota_errors_rest_the_provider(monkeypatch):
+    import httpx
+    from app import llm as L
+    req = httpx.Request("POST", "https://x")
+    daily = httpx.Response(429, request=req, text='{"error": {"details": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}}')
+    assert L._quota_error(daily).wait == 3600
+    burst = httpx.Response(429, request=req, text='{"error": {"message": "slow down"}}')
+    assert L._quota_error(burst) is None  # short limits are retried, not rested
+    calls = []
+
+    def gemini(*a):
+        calls.append("gemini")
+        raise L.QuotaError("quota", 600)
+
+    monkeypatch.setattr(L, "available", lambda: ["gemini", "groq"])
+    monkeypatch.setitem(L._CALL, "gemini", gemini)
+    monkeypatch.setitem(L._CALL, "groq", lambda *a: '{"ok": true}')
+    monkeypatch.setattr(L, "_resting", {})
+    assert L.ask_json("s", "u") == ({"ok": True}, "groq")
+    assert L.ask_json("s", "u") == ({"ok": True}, "groq")
+    assert calls == ["gemini"]  # second request skipped the resting provider
+
+
+def test_top_text_modes_and_no_captions(tmp_path):
+    from app import options
+    words = [{"w": w, "s": i * 0.5, "e": i * 0.5 + 0.4} for i, w in enumerate("aaj hum baat karenge".split())]
+    always = build_ass(words, tmp_path / "a.ass", clip_len=20, hook="Europe visa ka sach!", hook_seconds=20,
+                       show_captions=False).read_text(encoding="utf-8")
+    top = [l for l in always.splitlines() if ",Hook," in l]
+    assert len(top) == 1 and "0:00:20.00" in top[0] and "\\fad(150,0)" in top[0]   # stays the whole clip
+    assert not [l for l in always.splitlines() if l.startswith("Dialogue: 0")]     # no captions
+    intro = build_ass(words, tmp_path / "b.ass", clip_len=20, hook="Hi", hook_seconds=3).read_text(encoding="utf-8")
+    assert "0:00:03.00,Hook" in intro and "\\fad(150,250)" in intro
+    # old projects: the on/off hook switch becomes the new setting
+    assert options.normalise({"hook": False})["top_text"] == "off"
+    assert options.normalise({"hook": True})["top_text"] == "intro"
+    assert options.normalise({"top_text": "always"})["top_text"] == "always"
+    assert options.normalise({})["top_source"] == "hook"
+
+
+# --------------------------------------------------------------------------- Reels boost
+
+def _w(text, s, e, **kw):
+    return {"w": text, "s": s, "e": e, **kw}
+
+
+def test_pauses_are_cut_and_the_end_is_tight():
+    from app import reels
+    words = [_w("a", 0.1, 1.0), _w("b", 1.1, 2.0), _w("c", 3.5, 4.0), _w("d", 4.1, 9.0)]  # 'd' swallows a pause
+    silences = [(2.0, 3.5), (5.0, 10.0)]
+    segs = reels.keep_segments(words, 10.0, 0.6, True, silences)
+    assert segs[0][0] == 0.0 and len(segs) == 2
+    assert abs(segs[0][1] - 2.12) < 1e-6 and abs(segs[1][0] - 3.38) < 1e-6
+    assert segs[-1][1] <= 5.0 + reels.TAIL + 1e-6          # ends when the sound stops, not when 'd' "ends"
+    assert reels.keep_segments(words, 10.0, None, False) == [(0.0, 10.0)]
+
+
+def test_cold_open_words_play_first_and_in_place():
+    from app import reels
+    words = [_w("intro", 0.2, 1.0), _w("big", 6.0, 6.5, k=True), _w("reveal", 6.6, 7.2)]
+    timeline, out_len = reels.build_timeline([(0.0, 8.0)], (5.9, 7.4))
+    assert abs(out_len - 9.5) < 1e-6
+    mapped = reels.map_words(words, timeline)
+    assert [m["w"] for m in mapped] == ["big", "reveal", "intro", "big", "reveal"]
+    assert mapped[0]["s"] == 0.1 and mapped[0].get("k") and mapped[3]["s"] == 7.5
+    lines, texts = reels.map_lines([[words[0]], words[1:]], timeline, ["Intro!", "Big reveal"])
+    assert texts == ["Big reveal", "Intro!", "Big reveal"] and len(lines) == 3
+
+
+def test_zoom_flips_at_cuts_and_keywords_match_by_time():
+    from app import reels
+    timeline, _ = reels.build_timeline([(0, 3), (4, 12)], (8, 10))
+    start, toggles = reels.zoom_plan(timeline, [_w("x", t, t + 0.3) for t in (2.5, 6.0, 9.0, 12.0)])
+    assert start == 1 and toggles[:2] == [2.0, 5.0]
+    expr = reels.zoom_expr(1.06, start, toggles)
+    assert expr.startswith("(1+0.060*mod(1+gte(t,2.000)")
+    marked = reels.mark_keywords([_w("paisa", 3.0, 3.4), _w("hai", 3.5, 3.7)], [3.01])
+    assert marked[0].get("k") and not marked[1].get("k")
+
+
+def test_rule_extras_without_ai(monkeypatch):
+    from app import reels
+    monkeypatch.setattr(llm, "available", lambda: [])
+    words = [_w("normal", 0, 1), _w("₹500", 6, 6.5), _w("sach", 7, 7.4)]
+    sents = [{"s": 1.0, "e": 3.0, "text": "Hello there"}, {"s": 6.0, "e": 8.0, "text": "Kya ye sach hai?"}]
+    ex = reels.pick_extras(words, 20.0, sents)
+    assert ex["by"] == "rules" and ex["cold"] == [5.92, 8.15] and ex["keys"] == [6.0, 7.0]
+
+
+def test_reels_render_end_to_end(tmp_path):
+    import pytest
+    from app.config import FFMPEG
+    from app.media import probe
+    from app.render import render, save_cover
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    src, music = tmp_path / "src.mp4", tmp_path / "m.mp3"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:d=12:r=25", "-f", "lavfi", "-i", "sine=d=12", "-shortest", src)
+    _ffmpeg("-f", "lavfi", "-i", "sine=f=330:d=3", music)
+    ass = build_ass([_w("hello", 0.2, 0.8, k=True), _w("world", 0.9, 1.5)], tmp_path / "c.ass", clip_len=9,
+                    hook="Top text", hook_seconds=9, keyword_colour="#4dff88")
+    plan = {"layout": "crop", "crop_w": 202, "crop_h": 360, "pieces": [(0.0, 12.0, 100.0, 200.0)]}
+    edit = {"segments": [(0.0, 3.0), (4.0, 8.0)], "cold": (6.0, 8.0), "zoom": 1.1, "zoom_start": 1,
+            "zoom_toggles": [2.0, 5.0], "bar": "#ffe500", "music_volume": 0.2}
+    out = render(video_src=str(src), audio_src=str(src), start=1.0, end=11.0, plan=plan, ass_path=ass,
+                 out_path=tmp_path / "out.mp4", workdir=tmp_path, resolution="720", edit=edit, music_file=str(music))
+    info = probe(str(out))
+    assert (info["width"], info["height"]) == (720, 1280) and info["has_audio"]
+    assert abs(info["duration"] - 9.0) < 0.3          # 2 s cold open + 3 s + 4 s
+    assert save_cover(out, tmp_path / "out.jpg", 1.0)

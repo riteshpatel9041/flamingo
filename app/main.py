@@ -1,0 +1,346 @@
+"""Flamingo web server (FastAPI). Run: python -m app  (or run.bat)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import string
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from app import __version__, gpu, llm, options as optmod, projects
+from app.config import (EXPORTS_DIR, SettingsError, FFMPEG, FONTS_DIR, VIDEO_EXTENSIONS, WEB_DIR, YUNET_MODEL, load_settings,
+                        public_settings, save_settings)
+from app.jobs import jobs
+from app.media import MediaError, nvenc_available
+from app.youtube import YouTubeError
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+for _noisy in ("httpx", "huggingface_hub", "faster_whisper"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+log = logging.getLogger("flamingo")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    jobs.bind_loop(asyncio.get_running_loop())
+    # Projects left "analyzing" by a crash or closed window can't be running any more.
+    for p in projects.list_projects():
+        if p["status"] == "analyzing":
+            proj = projects.load(p["id"])
+            proj.update(status="error", error="Analysis was interrupted (app closed). Click Re-analyse.")
+            projects.save(proj)
+    log.info("Flamingo %s ready", __version__)
+    yield
+
+
+app = FastAPI(title="Flamingo", version=__version__, lifespan=lifespan)
+# Local app: refuse requests addressed to any other host name (blocks DNS-rebinding from web pages).
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"])
+
+
+class _FreshStatic(StaticFiles):
+    """UI files: the browser re-checks them each load (a cheap ETag check), so updates show up at once."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+app.mount("/static", _FreshStatic(directory=WEB_DIR), name="static")
+app.mount("/exports", StaticFiles(directory=EXPORTS_DIR), name="exports")
+
+
+@app.exception_handler(projects.ProjectError)
+@app.exception_handler(YouTubeError)
+@app.exception_handler(MediaError)
+@app.exception_handler(SettingsError)
+async def _user_error(_: Request, exc: Exception):
+    log.warning("Request refused: %s", exc)
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.get("/", include_in_schema=False)
+async def index():
+    return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+# --------------------------------------------------------------------------- status & settings
+
+@app.get("/api/status")
+async def status():
+    s = load_settings()
+    return {
+        "version": __version__,
+        "ffmpeg": bool(FFMPEG),
+        "nvenc": await run_in_threadpool(nvenc_available),
+        "gpu": await run_in_threadpool(gpu.gpu_name),
+        "cuda_whisper": await run_in_threadpool(gpu.cuda_whisper_ok),
+        "groq": bool(s.get("groq_api_key")),
+        "ai": llm.available(),
+        "face_model": YUNET_MODEL.is_file(),
+        "hindi_font": any(FONTS_DIR.glob("NotoSansDevanagari*")),
+        "jobs": jobs.active(),
+    }
+
+
+@app.get("/api/options")
+async def options():
+    return {"schema": optmod.OPTION_SCHEMA, "defaults": optmod.DEFAULTS, "length_presets": optmod.LENGTH_PRESETS,
+            "reels_preset": {k: optmod.DEFAULTS[k] for k in optmod.REELS_KEYS},
+            # kept for older UI code
+            "languages": optmod.LANGUAGES, "scripts": optmod.SCRIPTS, "layouts": optmod.LAYOUTS,
+            "styles": optmod.SCHEMA["style"]["options"]}
+
+
+@app.get("/api/settings")
+async def get_settings():
+    return public_settings()
+
+
+@app.post("/api/settings")
+async def post_settings(payload: dict):
+    save_settings(payload)
+    return public_settings()
+
+
+@app.post("/api/settings/test")
+async def test_settings():
+    s = load_settings()
+    out = await run_in_threadpool(llm.test_connection)
+    if s.get("groq_api_key"):
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get("https://api.groq.com/openai/v1/models",
+                                     headers={"Authorization": f"Bearer {s['groq_api_key']}"})
+            out["groq"] = "ok" if r.status_code == 200 else f"error: HTTP {r.status_code}"
+        except httpx.HTTPError as exc:
+            out["groq"] = f"error: {exc}"
+    else:
+        out["groq"] = "not configured"
+    return out
+
+
+# --------------------------------------------------------------------------- file browser
+
+class BrowseIn(BaseModel):
+    path: str = ""
+
+
+@app.post("/api/browse")
+async def browse(body: BrowseIn):
+    raw = body.path.strip().strip('"')
+    if not raw:
+        if sys.platform == "win32":
+            drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+            home = Path.home()
+            quick = [str(p) for p in (home / "Videos", home / "Downloads", home / "Desktop") if p.is_dir()]
+            return {"path": "", "parent": None, "dirs": quick + drives, "videos": [], "absolute": True}
+        raw = str(Path.home())
+    p = Path(raw)
+    if p.is_file():
+        p = p.parent
+    if not p.is_dir():
+        raise HTTPException(400, "Folder not found")
+    dirs, videos = [], []
+    try:
+        for item in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+            if item.name.startswith(("$", ".")):
+                continue
+            try:
+                if item.is_dir():
+                    dirs.append(item.name)
+                elif item.suffix.lower() in VIDEO_EXTENSIONS:
+                    videos.append({"name": item.name, "size_mb": round(item.stat().st_size / 1048576, 1)})
+            except OSError:
+                continue
+    except PermissionError:
+        raise HTTPException(403, "Permission denied")
+    parent = str(p.parent) if p.parent != p else ""
+    return {"path": str(p), "parent": parent, "dirs": dirs, "videos": videos, "absolute": False}
+
+
+# --------------------------------------------------------------------------- projects
+
+class CreateIn(BaseModel):
+    source: str
+    options: dict = {}
+
+
+@app.get("/api/projects")
+async def list_projects():
+    return await run_in_threadpool(projects.list_projects)
+
+
+@app.post("/api/projects")
+async def create_project(body: CreateIn):
+    project = await run_in_threadpool(projects.create, body.source, body.options)
+    job = jobs.submit("analyze", f"Analysing {project['title'][:60]}",
+                      lambda ctx: projects.analyse(ctx, project["id"]), project_id=project["id"])
+    return {"project": project, "job": job.public()}
+
+
+@app.get("/api/projects/{pid}")
+async def get_project(pid: str):
+    p = await run_in_threadpool(projects.load, pid)
+    p.pop("sentences", None)
+    p["options"] = projects.normalise_options(p.get("options"))
+    for c in p.get("clips", []):
+        c.pop("captions", None)
+        c.pop("plan_cache", None)
+    return p
+
+
+@app.delete("/api/projects/{pid}")
+async def delete_project(pid: str):
+    if any(j["project_id"] == pid for j in jobs.active()):
+        raise HTTPException(409, "This project has a running job; cancel it first")
+    await run_in_threadpool(projects.delete, pid)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/analyze")
+async def reanalyse(pid: str, body: dict):
+    project = await run_in_threadpool(projects.load, pid)
+    project["options"] = projects.normalise_options({**project["options"], **(body.get("options") or {})})
+    projects.save(project)
+    job = jobs.submit("analyze", f"Analysing {project['title'][:60]}",
+                      lambda ctx: projects.analyse(ctx, pid), project_id=pid)
+    return {"job": job.public()}
+
+
+@app.patch("/api/projects/{pid}/options")
+async def set_options(pid: str, body: dict):
+    project = await run_in_threadpool(projects.load, pid)
+    project["options"] = projects.normalise_options({**project["options"], **body})
+    projects.save(project)
+    return project["options"]
+
+
+@app.patch("/api/projects/{pid}/clips/{cid}")
+async def patch_clip(pid: str, cid: str, body: dict):
+    clip = await run_in_threadpool(projects.update_clip, pid, cid, body)
+    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache")}
+
+
+class NewClipIn(BaseModel):
+    start: float
+    end: float
+    title: str = ""
+
+
+@app.post("/api/projects/{pid}/clips")
+async def add_clip(pid: str, body: NewClipIn):
+    clip = await run_in_threadpool(projects.add_clip, pid, body.start, body.end, body.title)
+    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache")}
+
+
+@app.delete("/api/projects/{pid}/clips/{cid}")
+async def delete_clip(pid: str, cid: str):
+    if any(j["project_id"] == pid and j["kind"] == "render" for j in jobs.active()):
+        raise HTTPException(409, "Wait for the running export to finish")
+    await run_in_threadpool(projects.delete_clip, pid, cid)
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/clips/{cid}/captions")
+async def get_captions(pid: str, cid: str, script: str = "auto"):
+    def work():
+        project = projects.load(pid)
+        clip = projects._find_clip(project, cid)
+        resolved = projects.resolve_script(project, script)
+        lines = projects.caption_lines(project, clip, resolved)
+        projects.set_caption_lines(pid, cid, resolved, lines)
+        return {"script": resolved, "lines": lines}
+    return await run_in_threadpool(work)
+
+
+@app.put("/api/projects/{pid}/clips/{cid}/captions")
+async def put_captions(pid: str, cid: str, body: dict):
+    lines = await run_in_threadpool(projects.set_caption_lines, pid, cid, body.get("script", "auto"),
+                                    body.get("lines") or [])
+    return {"lines": lines}
+
+
+@app.post("/api/projects/{pid}/render")
+async def render_clips(pid: str, body: dict):
+    project = await run_in_threadpool(projects.load, pid)
+    ids = body.get("clip_ids") or [c["id"] for c in project["clips"] if c.get("selected", True)]
+    if not ids:
+        raise HTTPException(400, "Select at least one clip")
+    overrides = body.get("options") or {}
+    if overrides:
+        project["options"] = projects.normalise_options({**project["options"], **overrides})
+        projects.save(project)
+    out = []
+    for cid in ids:
+        clip = projects._find_clip(project, cid)
+        job = jobs.submit("render", f"Rendering “{(clip.get('title') or 'clip')[:50]}”",
+                          lambda ctx, cid=cid: projects.render_clip(ctx, pid, cid), project_id=pid)
+        out.append(job.public())
+    return {"jobs": out}
+
+
+@app.get("/api/projects/{pid}/media")
+async def source_media(pid: str):
+    project = await run_in_threadpool(projects.load, pid)
+    src = project["source"]
+    if src["kind"] != "file" or not Path(src["path"]).is_file():
+        raise HTTPException(404, "No local media for this project")
+    return FileResponse(src["path"])
+
+
+@app.post("/api/projects/{pid}/open-folder")
+async def open_folder(pid: str):
+    projects.load(pid)
+    folder = EXPORTS_DIR / pid
+    folder.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(folder)  # noqa: S606 - opens Explorer on the user's own export folder
+    return {"path": str(folder)}
+
+
+# --------------------------------------------------------------------------- jobs
+
+@app.get("/api/jobs")
+async def list_jobs():
+    return jobs.active()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    return {"ok": jobs.cancel(job_id)}
+
+
+@app.get("/api/events")
+async def events(request: Request):
+    q = jobs.subscribe()
+
+    async def stream():
+        try:
+            for j in jobs.active():
+                yield f"data: {json.dumps(j, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            jobs.unsubscribe(q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

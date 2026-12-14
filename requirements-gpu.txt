@@ -1,0 +1,3 @@
+# Optional: lets the local Whisper fallback run on an NVIDIA GPU (CUDA 12 runtime for CTranslate2).
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

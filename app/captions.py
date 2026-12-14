@@ -1,0 +1,171 @@
+"""Burned-in captions as ASS subtitles (rendered by FFmpeg's libass).
+
+Supports Latin (English / Roman Hinglish) and Devanagari (Hindi) with a font that has Hindi glyphs.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.config import FONTS_DIR
+from app.language import group_caption_lines, has_devanagari, join_words
+from app.options import ass_colour
+
+STYLES = {
+    # name: (highlight colour BGR hex, uppercase latin, border style, description)
+    "karaoke": {"hi": "&H0000E5FF", "upper": True, "box": False, "label": "Bold, active word yellow"},
+    "neon": {"hi": "&H0066FF33", "upper": True, "box": False, "label": "Bold, active word green"},
+    "boxed": {"hi": None, "upper": False, "box": True, "label": "White text on dark box"},
+    "clean": {"hi": None, "upper": False, "box": False, "label": "Simple white text"},
+}
+
+LATIN_FONT = "Arial Black"
+DEVANAGARI_FONT = "Noto Sans Devanagari" if any(FONTS_DIR.glob("NotoSansDevanagari*")) else "Nirmala UI"
+
+
+def ass_time(t: float) -> str:
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _clean(text: str) -> str:
+    return text.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def line_limits(style: str = "karaoke", words_per_line: int | str = 0) -> tuple[int, int]:
+    """(max words, max characters) per caption line."""
+    n = int(words_per_line or 0)
+    if n > 0:
+        return n, max(10, n * 9)
+    upper = STYLES.get(style, STYLES["karaoke"])["upper"]
+    return (3, 18) if upper else (4, 22)
+
+
+def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str = "karaoke",
+              hook: str = "", hook_seconds: float = 3.0, line_texts: list[str] | None = None,
+              lines: list[list[dict]] | None = None, size_pct: float = 100, pos_pct: float = 29,
+              words_per_line: int | str = 0, uppercase: str = "auto", highlight: str | None = None,
+              show_captions: bool = True, keyword_colour: str | None = None) -> Path:
+    """`words` have clip-relative times. `line_texts` replaces line text (translations: no word highlight).
+
+    The script is laid out for 1080x1920; libass scales it to the real output size."""
+    cfg = STYLES.get(style, STYLES["karaoke"])
+    devanagari = any(has_devanagari(w["w"]) for w in words) or any(has_devanagari(t) for t in line_texts or [])
+    font = DEVANAGARI_FONT if devanagari else LATIN_FONT
+    base = 94 if devanagari else 80          # Devanagari looks smaller at the same point size
+    size = int(round(base * max(0.4, size_pct / 100)))
+    if uppercase == "on":
+        upper = not devanagari
+    elif uppercase == "off":
+        upper = False
+    else:
+        upper = cfg["upper"] and not devanagari  # mixed Hindi + CAPS English looks unbalanced
+    hi_colour = cfg["hi"]
+    if hi_colour and highlight:
+        hi_colour = ass_colour(highlight)
+    margin_v = int(round(1920 * max(0.0, min(0.9, pos_pct / 100))))
+    if lines is None:
+        mw, mc = line_limits(style, words_per_line)
+        lines = group_caption_lines(words, max_words=mw, max_chars=mc)
+    if not show_captions:
+        lines, line_texts = [], None
+
+    border_style, outline, shadow, back = (3, 18, 0, "&H99000000") if cfg["box"] else (1, 7, 3, "&H80000000")
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+        "MarginR, MarginV, Encoding\n"
+        f"Style: Cap,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},-1,0,0,0,100,100,0,0,"
+        f"{border_style},{outline},{shadow},2,70,70,{margin_v},1\n"
+        f"Style: Hook,{DEVANAGARI_FONT if has_devanagari(hook) else LATIN_FONT},"
+        f"{80 if has_devanagari(hook) else 68},&H00FFFFFF,&H00FFFFFF,"
+        "&H00000000,&HE6232323,-1,0,0,0,100,100,0,0,3,22,0,8,80,80,230,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    events: list[str] = []
+
+    def fmt_word(text: str) -> str:
+        text = _clean(text)
+        return text.upper() if upper else text
+
+    kw_colour = ass_colour(keyword_colour) if keyword_colour else None
+
+    def plain(w: dict) -> str:
+        """A word that isn't being spoken right now (key words keep their colour and pop)."""
+        txt = fmt_word(w["w"])
+        if kw_colour and w.get("k"):
+            return f"{{\\c{kw_colour}&\\fscx112\\fscy112}}{txt}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+        return txt
+
+    for li, line in enumerate(lines):
+        if not line:
+            continue
+        nxt_start = lines[li + 1][0]["s"] if li + 1 < len(lines) and lines[li + 1] else clip_len
+        line_end = min(nxt_start, line[-1]["e"] + 0.6, clip_len)
+        line_start = max(0.0, line[0]["s"])
+        if line_end - line_start < 0.05:
+            continue
+        if line_texts is not None:
+            events.append(f"Dialogue: 0,{ass_time(line_start)},{ass_time(line_end)},Cap,,0,0,0,,"
+                          f"{fmt_word(line_texts[li])}")
+            continue
+        if not hi_colour:
+            events.append(f"Dialogue: 0,{ass_time(line_start)},{ass_time(line_end)},Cap,,0,0,0,,"
+                          f"{' '.join(plain(w) for w in line)}")
+            continue
+        for wi, w in enumerate(line):
+            a = line_start if wi == 0 else max(line_start, w["s"])
+            b = line[wi + 1]["s"] if wi + 1 < len(line) else line_end
+            if b - a < 0.02:
+                continue
+            parts = []
+            for k, other in enumerate(line):
+                if k == wi:
+                    pop = 118 if other.get("k") and kw_colour else 108
+                    parts.append(f"{{\\c{hi_colour}&\\fscx{pop}\\fscy{pop}}}{fmt_word(other['w'])}"
+                                 f"{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
+                else:
+                    parts.append(plain(other))
+            events.append(f"Dialogue: 0,{ass_time(a)},{ass_time(b)},Cap,,0,0,0,,{' '.join(parts)}")
+
+    if hook.strip():
+        stays = hook_seconds >= clip_len  # "whole clip": no fade-out at the end
+        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(hook_seconds, clip_len))},Hook,,0,0,0,,"
+                      f"{{\\fad(150,{0 if stays else 250})}}{_clean(hook.strip())}")
+
+    out_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return out_path
+
+
+def lines_for_editing(words: list[dict], style: str = "karaoke", words_per_line: int | str = 0) -> list[dict]:
+    mw, mc = line_limits(style, words_per_line)
+    lines = group_caption_lines(words, max_words=mw, max_chars=mc)
+    return [{"s": l[0]["s"], "e": l[-1]["e"], "text": join_words(l), "words": l} for l in lines if l]
+
+
+def lines_from_edits(edited: list[dict]) -> list[list[dict]]:
+    """Word lists per caption line. Unedited lines keep exact word timings; edited lines get timings
+    spread across the line by character length."""
+    out: list[list[dict]] = []
+    for line in edited:
+        tokens = (line.get("text") or "").split()
+        if not tokens:
+            continue
+        orig = line.get("words") or []
+        if orig and [w["w"] for w in orig] == tokens:
+            out.append([dict(w) for w in orig])
+            continue
+        s, e = float(line["s"]), float(line["e"])
+        total = sum(len(t) for t in tokens) or 1
+        t, words = s, []
+        for tok in tokens:
+            d = (e - s) * len(tok) / total
+            words.append({"w": tok, "s": round(t, 3), "e": round(t + d, 3)})
+            t += d
+        out.append(words)
+    return out
