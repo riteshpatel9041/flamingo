@@ -199,6 +199,7 @@ async def get_project(pid: str):
     for c in p.get("clips", []):
         c.pop("captions", None)
         c.pop("plan_cache", None)
+        c.pop("cover_cache", None)
     return p
 
 
@@ -231,7 +232,7 @@ async def set_options(pid: str, body: dict):
 @app.patch("/api/projects/{pid}/clips/{cid}")
 async def patch_clip(pid: str, cid: str, body: dict):
     clip = await run_in_threadpool(projects.update_clip, pid, cid, body)
-    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache")}
+    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache", "cover_cache")}
 
 
 class NewClipIn(BaseModel):
@@ -243,7 +244,7 @@ class NewClipIn(BaseModel):
 @app.post("/api/projects/{pid}/clips")
 async def add_clip(pid: str, body: NewClipIn):
     clip = await run_in_threadpool(projects.add_clip, pid, body.start, body.end, body.title)
-    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache")}
+    return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache", "cover_cache")}
 
 
 @app.delete("/api/projects/{pid}/clips/{cid}")
@@ -290,6 +291,18 @@ async def render_clips(pid: str, body: dict):
                           lambda ctx, cid=cid: projects.render_clip(ctx, pid, cid), project_id=pid)
         out.append(job.public())
     return {"jobs": out}
+
+
+@app.post("/api/projects/{pid}/clips/{cid}/cover")
+async def redo_cover(pid: str, cid: str, body: dict):
+    """Redo an exported clip's cover: `next` picks the next-best face, otherwise the cover text is re-applied."""
+    project = await run_in_threadpool(projects.load, pid)
+    clip = projects._find_clip(project, cid)
+    if not clip.get("render"):
+        raise HTTPException(400, "Export the clip first")
+    job = jobs.submit("render", f"Cover for “{(clip.get('title') or 'clip')[:50]}”",
+                      lambda ctx: projects.new_cover(ctx, pid, cid, bool(body.get("next"))), project_id=pid)
+    return {"job": job.public()}
 
 
 @app.get("/api/projects/{pid}/media")

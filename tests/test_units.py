@@ -324,3 +324,83 @@ def test_reels_render_end_to_end(tmp_path):
     assert (info["width"], info["height"]) == (720, 1280) and info["has_audio"]
     assert abs(info["duration"] - 9.0) < 0.3          # 2 s cold open + 3 s + 4 s
     assert save_cover(out, tmp_path / "out.jpg", 1.0)
+
+
+# --------------------------------------------------------------------------- designed covers
+
+def _face(x, y, w, h, conf=0.95, yaw=0.0):
+    """A YuNet-style row: box, right eye, left eye, nose, mouth corners, confidence."""
+    ex, ey, mx = x + w * 0.3, y + h * 0.4, x + w * 0.35
+    nose = x + w * 0.5 + yaw * w * 0.4
+    return [x, y, w, h, ex, ey, x + w * 0.7, ey, nose, y + h * 0.6, mx, y + h * 0.78, x + w * 0.65, y + h * 0.78, conf]
+
+
+def test_cover_prefers_real_front_facing_unclipped_faces():
+    from app import cover
+    good = cover.face_score(_face(260, 100, 120, 150), 640, 360, 200)
+    assert good > 0
+    assert cover.face_score(_face(260, 100, 120, 150, conf=0.5), 640, 360, 200) == 0       # unsure detection
+    assert cover.face_score(_face(260, 100, 120, 150, yaw=0.9), 640, 360, 200) == 0        # side view
+    hand = _face(200, 120, 220, 220); hand[6], hand[7] = hand[4] + 20, hand[5]              # "eyes" 20 px apart
+    assert cover.face_score(hand, 640, 360, 200) == 0
+    assert cover.face_score(_face(560, 100, 120, 150), 640, 360, 200) < good * 0.6         # cut off at the edge
+    assert cover.face_score(_face(260, 100, 120, 150), 640, 360, 5) < good                 # blurry
+
+
+def test_cover_text_crop_and_options(tmp_path):
+    from app import cover, options
+    assert cover.clean_text("Royal Look Ka *Secret* 🤫") == "Royal Look Ka *Secret*"
+    assert cover._emphasis("Visa *REJECT* ho gaya", "") == ("Visa REJECT ho gaya", "REJECT")
+    ass = cover.title_ass("Visa *reject* ho gaya", "", "#ffe500", tmp_path / "c.ass").read_text(encoding="utf-8")
+    assert "VISA {\\c&H0000E5FF&" in ass and "REJECT" in ass and "PlayResY: 1920" in ass
+    cw, ch, x, y = cover.face_crop({"cx": 1800, "cy": 500, "fw": 200, "fh": 260}, 1920, 1080)
+    assert abs(cw / ch - 9 / 16) < 0.01 and x + cw <= 1920 and y >= 0 and y + ch <= 1080
+    assert options.normalise({"cover": False})["cover"] == "off"
+    assert options.normalise({"cover": True})["cover"] == "designed"
+    assert options.normalise({})["cover_embed"] is True and options.normalise({})["cover_intro"] is False
+
+
+def test_cover_embed_and_first_frame(tmp_path):
+    import pytest
+    import subprocess
+    from app import cover
+    from app.config import FFMPEG, FFPROBE
+    from app.media import probe
+    from app.render import render
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    src, jpg = tmp_path / "src.mp4", tmp_path / "c.jpg"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:d=6:r=25", "-f", "lavfi", "-i", "sine=d=6", "-shortest", src)
+    _ffmpeg("-f", "lavfi", "-i", "color=c=red:s=720x1280", "-frames:v", "1", jpg)
+    plan = {"layout": "fit"}
+    edit = {"segments": [(0.0, 4.0)], "zoom": 1.06, "zoom_start": 0, "zoom_toggles": [2.0], "bar": "#ffe500"}
+    out = render(video_src=str(src), audio_src=str(src), start=0.5, end=4.5, plan=plan, ass_path=None,
+                 out_path=tmp_path / "o.mp4", workdir=tmp_path, resolution="720", edit=edit, intro_image=jpg)
+    assert abs(probe(str(out))["duration"] - 4.1) < 0.25
+    first = subprocess.run([FFMPEG, "-v", "error", "-i", str(out), "-frames:v", "1", "-vf", "scale=1:1",
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+    assert first[0] > 200 and first[1] < 60                      # the red cover comes first
+    for _ in range(2):                                           # re-embedding replaces, never piles up
+        assert cover.embed_cover(out, jpg)
+    streams = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
+                              "stream=codec_name:stream_disposition=attached_pic", "-of", "csv=p=0", str(out)],
+                             capture_output=True, text=True).stdout.split()
+    assert streams.count("mjpeg,1") == 1 and len(streams) == 3
+
+
+def test_export_check_catches_a_picture_that_stops_early(tmp_path):
+    import pytest
+    from app.config import FFMPEG
+    from app.render import _check_output
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    f = tmp_path / "frozen.mp4"   # 1 s of picture, 5 s of sound (a web stream that died mid-export)
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x284:d=1:r=25", "-f", "lavfi", "-i", "sine=d=5", f)
+    assert "picture stopped early" in _check_output(f, 5.0, want_audio=True)
+
+
+def test_fit_framing_keeps_captions_off_the_picture():
+    from app.projects import fit_caption_pos
+    assert fit_caption_pos(35, 115, 1920, 1080) < 26      # 16:9 picture covers about 34-66 % of the height
+    assert fit_caption_pos(20, 115, 1920, 1080) == 20     # already below it
+    assert fit_caption_pos(70, 100, 1920, 1080) == 70     # above it

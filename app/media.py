@@ -45,7 +45,8 @@ def probe(src: str) -> dict:
     if res.returncode != 0:
         raise MediaError(f"Could not read the video: {_err(res)}")
     data = json.loads(res.stdout.decode("utf-8", "replace") or "{}")
-    info = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0, "has_audio": False, "has_video": False}
+    info = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0, "has_audio": False, "has_video": False,
+            "video_duration": 0.0}
     try:
         info["duration"] = float(data.get("format", {}).get("duration") or 0.0)
     except ValueError:
@@ -55,6 +56,10 @@ def probe(src: str) -> dict:
             if s.get("disposition", {}).get("attached_pic"):
                 continue
             info["has_video"] = True
+            try:  # the picture's own length (the file's length can come from a longer sound track)
+                info["video_duration"] = float(s.get("duration") or 0.0)
+            except ValueError:
+                pass
             w, h = int(s.get("width") or 0), int(s.get("height") or 0)
             rot = 0
             for sd in s.get("side_data_list", []) or []:

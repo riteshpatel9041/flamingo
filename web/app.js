@@ -199,7 +199,7 @@ function connectEvents() {
     const finished = ["done", "error", "cancelled"].includes(job.status);
     if (finished && prev?.status !== job.status) {
       if (job.status === "error") toast(job.message, true);
-      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready!" : "Clip exported ✔");
+      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready!" : (job.label || "").startsWith("Cover") ? "Cover updated ✔" : "Clip exported ✔");
       setTimeout(() => { state.jobs.delete(job.id); renderJobs(); }, job.status === "error" ? 8000 : 2500);
       loadProjects();
       if (job.project_id && job.project_id === state.current) openProject(state.current, true);
@@ -384,6 +384,8 @@ function clipCard(c) {
     <div class="cbody">
       <input class="title" data-f="title" value="${esc(c.title)}" title="Title (also the file name)">
       <input data-f="hook" value="${esc(c.hook)}" placeholder="Hook line (top text)" title="Hook">
+      ${o.cover === "designed" ? `<input data-f="cover_text" value="${esc(c.cover_text || "")}" maxlength="60"
+        placeholder="Cover text: AI writes it on export · *word* = coloured" title="Big text on the cover image (2-4 words work best)">` : ""}
       <div class="times">
         <div><label class="lbl">Start (s) · ${fmt(c.start)}</label><input type="number" step="0.1" min="0" data-f="start" value="${c.start}"></div>
         <div><label class="lbl">End (s) · ${fmt(c.end)}</label><input type="number" step="0.1" min="0" data-f="end" value="${c.end}"></div>
@@ -400,11 +402,14 @@ function clipCard(c) {
       </div>
     </div>
     ${r ? `<div class="rendered"><video controls preload="metadata" src="${esc(r.url)}?v=${Math.round(r.at || 0)}"></video>
+      ${r.cover ? `<a href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" target="_blank" title="Open the cover image"><img class="cover" alt="Cover" src="${esc(r.cover)}?v=${Math.round(r.at || 0)}"></a>` : ""}
       <div class="info"><b>Exported ✔</b><span>${esc(r.file)}</span>
       <span>${r.size_mb} MB · ${esc(r.layout)} · ${esc(r.script)}${r.resolution ? " · " + esc(r.resolution) + "p" : ""}</span>
       ${r.seconds ? `<span>${(+r.seconds).toFixed(1)}s${r.cold_open ? " · cold open" : ""}${r.cuts ? ` · ${r.cuts} pause${r.cuts > 1 ? "s" : ""} cut` : ""}</span>` : ""}
       <div class="row"><a class="btn small" href="${esc(r.url)}" download>Download</a>
-        ${r.cover ? `<a class="btn small ghost" href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" download title="Cover image for the Reel">🖼 Cover</a>` : ""}</div></div></div>` : ""}
+        ${r.cover ? `<a class="btn small ghost" href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" download title="Cover image for the Reel">🖼 Cover</a>` : ""}</div>
+      ${o.cover === "designed" ? `<div class="row"><button class="btn small ghost" data-act="cover" title="Remake the cover with the current cover text">↻ Update cover</button>
+        <button class="btn small ghost" data-act="cover-next" title="Use the next-best face">🎲 Next face</button></div>` : ""}</div></div>` : ""}
   </div>`;
 }
 
@@ -425,6 +430,10 @@ function bindClip(c) {
   $('[data-act="render"]', el).onclick = () => renderClips([c.id]);
   $('[data-act="captions"]', el).onclick = () => openCaptions(c);
   $('[data-act="delete"]', el).onclick = () => deleteClip(c);
+  for (const [act, next] of [["cover", false], ["cover-next", true]]) {
+    const b = $(`[data-act="${act}"]`, el);
+    if (b) b.onclick = () => redoCover(c, next);
+  }
   const v = $(".preview video", el);
   if (v) v.addEventListener("timeupdate", () => { if (v.currentTime >= +v.dataset.end) v.pause(); });
 }
@@ -435,6 +444,14 @@ async function renderClips(ids) {
     const { jobs } = await api(`/api/projects/${state.current}/render`, { method: "POST", body: { clip_ids: ids } });
     jobs.forEach((j) => state.jobs.set(j.id, j)); renderJobs();
     toast(`Exporting ${ids.length} clip${ids.length > 1 ? "s" : ""}…`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function redoCover(c, next) {
+  try {
+    const { job } = await api(`/api/projects/${state.current}/clips/${c.id}/cover`, { method: "POST", body: { next } });
+    state.jobs.set(job.id, job); renderJobs();
+    toast(state.project.options.cover_intro ? "Making a new cover… (Re-export to update the first frame too)" : "Making a new cover…");
   } catch (e) { toast(e.message, true); }
 }
 

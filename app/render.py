@@ -19,6 +19,8 @@ SIZES = {"1080": (1080, 1920), "720": (720, 1280)}
 # (NVENC cq, x264 crf, max bitrate). Shorts/Reels/TikTok re-encode uploads to ~4-6 Mbps, so more is wasted.
 QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "6M"), "small": (29, 27, "3500K")}
 
+INTRO = 0.1  # seconds the cover shows as the first frame
+
 
 def layout_chain(plan: dict, src: str, out: str, out_w: int = OUT_W, out_h: int = OUT_H, shift: float = 0.0) -> str:
     """9:16 framing for one input. `shift`: the input starts this many seconds into the clip."""
@@ -108,6 +110,35 @@ def build_graph(*, plan: dict, ass_name: str | None, out_w: int, out_h: int, edi
     return ";".join(g)
 
 
+def _fetch_piece(src: str, headers: dict | None, at: float, length: float, workdir: Path) -> str | None:
+    """Copy a few seconds of a web video to a local file (near-lossless), checked for the full length."""
+    out = workdir / "cold_piece.mp4"
+    for _ in range(3):
+        out.unlink(missing_ok=True)
+        res = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *input_args(src, headers),
+                              "-ss", f"{at:.3f}", "-i", src, "-t", f"{length + 0.5:.3f}", "-an", "-c:v", "libx264",
+                              "-preset", "ultrafast", "-crf", "12", str(out)],
+                             capture_output=True, creationflags=_NO_WINDOW)
+        if res.returncode == 0 and out.is_file():
+            try:
+                info = probe(str(out))
+                if info["has_video"] and (info["video_duration"] or info["duration"]) >= length - 0.1:
+                    return str(out)
+            except MediaError:
+                pass
+    log.warning("Could not fetch the cold-open piece; reading it from the web during the export")
+    return None
+
+
+def ensure_fonts(workdir: Path) -> None:
+    """Caption fonts next to the .ass files (FFmpeg runs with workdir as its folder)."""
+    fonts = workdir / "fonts"
+    if not fonts.is_dir():
+        fonts.mkdir(parents=True, exist_ok=True)
+        for f in FONTS_DIR.glob("*.[ot]tf"):
+            shutil.copy2(f, fonts / f.name)
+
+
 def _check_output(path: Path, dur: float, want_audio: bool) -> str:
     """FFmpeg can finish "successfully" after a web stream silently ends early; catch that here."""
     try:
@@ -120,16 +151,20 @@ def _check_output(path: Path, dur: float, want_audio: bool) -> str:
         return "the export came out without sound"
     if info["duration"] < min(dur * 0.9, dur - 0.5):
         return f"the export stopped early ({info['duration']:.1f} s of {dur:.1f} s)"
+    if 0 < info["video_duration"] < dur - 1.0:
+        return f"the picture stopped early ({info['video_duration']:.1f} s of {dur:.1f} s; the sound kept going)"
     return ""
 
 
 def render(*, video_src: str, audio_src: str | None, start: float, end: float, plan: dict,
            ass_path: Path | None, out_path: Path, workdir: Path, headers: dict | None = None,
            loudnorm: bool = True, resolution: str = "1080", quality: str = "balanced",
-           edit: dict | None = None, music_file: str | None = None, progress=lambda p, m: None) -> Path:
+           edit: dict | None = None, music_file: str | None = None, intro_image: Path | None = None,
+           progress=lambda p, m: None) -> Path:
     """`edit` (Reels boost) = {"segments": [(a, b)], "cold": (a, b)|None, "zoom": level, "zoom_start",
     "zoom_toggles", "bar": "#rrggbb"|None, "music_volume", "out_len"}, times relative to `start`.
-    `audio_src`: None when the video has no sound; the same path as `video_src` when it carries the sound."""
+    `audio_src`: None when the video has no sound; the same path as `video_src` when it carries the sound.
+    `intro_image`: shown for the first INTRO seconds (the cover as the video's own first frame)."""
     require_ffmpeg()
     edit = dict(edit or {})
     edit.setdefault("segments", [(0.0, round(end - start, 3))])
@@ -137,11 +172,8 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
     cold = edit.get("cold")
     edit["out_len"] = dur = max(0.2, sum(b - a for a, b in edit["segments"]) + ((cold[1] - cold[0]) if cold else 0))
     edit["loudnorm"] = loudnorm
-    fonts = workdir / "fonts"
-    if ass_path and not fonts.is_dir():
-        fonts.mkdir(parents=True, exist_ok=True)
-        for f in FONTS_DIR.glob("*.[ot]tf"):
-            shutil.copy2(f, fonts / f.name)
+    if ass_path:
+        ensure_fonts(workdir)
     ass_name = None
     if ass_path:
         ass_name = ass_path.name
@@ -166,15 +198,28 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
     if audio_src:
         a_main = f"{add(audio_src, start, span)}:a" if separate_audio else f"{iv}:a"
     v_cold = a_cold = None
+    cold_src = video_src
+    if cold and headers:  # web source: fetch the few cold-open seconds first, so the export needs one connection
+        cold_src = _fetch_piece(video_src, headers, start + cold[0], cold[1] - cold[0], workdir) or video_src
     if cold:
-        ic = add(video_src, start + cold[0], cold[1] - cold[0])
+        ic = add(cold_src, start + cold[0] if cold_src == video_src else 0.0, cold[1] - cold[0])
         v_cold = f"{ic}:v"
         if audio_src:
             a_cold = f"{add(audio_src, start + cold[0], cold[1] - cold[0])}:a" if separate_audio else f"{ic}:a"
     music = f"{add(music_file, 0, 0, loop=True)}:a" if music_file and audio_src else None
-    graph = build_graph(plan=plan, ass_name=ass_name, out_w=SIZES.get(str(resolution), SIZES["1080"])[0],
-                        out_h=SIZES.get(str(resolution), SIZES["1080"])[1], edit=edit, v_main=f"{iv}:v",
+    out_w, out_h = SIZES.get(str(resolution), SIZES["1080"])
+    graph = build_graph(plan=plan, ass_name=ass_name, out_w=out_w, out_h=out_h, edit=edit, v_main=f"{iv}:v",
                         a_main=a_main, v_cold=v_cold, a_cold=a_cold, music=music)
+    if intro_image:
+        inputs.extend(["-framerate", "30", "-loop", "1", "-t", f"{INTRO:.2f}", "-i", str(intro_image)])
+        ii = inputs.count("-i") - 1
+        graph = graph.replace("format=yuv420p[v]", "setsar=1,format=yuv420p[vm]")
+        graph += (f";[{ii}:v]scale={out_w}:{out_h}:out_range=tv,setsar=1,format=yuv420p[vi];"
+                  "[vi][vm]concat=n=2:v=1:a=0[v]")
+        if a_main:
+            graph = graph.replace("channel_layouts=stereo[a]", "channel_layouts=stereo[am]")
+            graph += f";[am]adelay={int(INTRO * 1000)}:all=1[a]"
+        dur += INTRO
 
     settings = load_settings()
     cq, crf, maxrate = QUALITY.get(quality, QUALITY["balanced"])

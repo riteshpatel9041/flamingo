@@ -172,3 +172,4 @@ input[type=color] { padding: 2px; height: 36px; cursor: pointer; }
 @media (max-width: 1100px) { .setwrap { grid-template-columns: 1fr; } .previewcol { position: static; } }
 
 .phone .ph-bar { position: absolute; top: 0; left: 0; height: 4px; width: 62%; border-radius: 0 2px 2px 0; }
+.rendered img.cover { width: 120px; aspect-ratio: 9/16; object-fit: cover; border-radius: 6px; display: block; }

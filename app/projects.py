@@ -17,7 +17,8 @@ from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS
 from app.jobs import JobContext
 from app.language import build_sentences, group_caption_lines, has_devanagari, transliterate_devanagari
 from app.media import MediaError, detect_scenes, find_silences, probe
-from app.render import render, save_cover
+from app.render import SIZES, render, save_cover
+from app import cover as covers
 from app.transcribe import transcribe
 
 log = logging.getLogger("flamingo")
@@ -102,10 +103,13 @@ def update_clip(pid: str, clip_id: str, changes: dict) -> dict:
                 clip["captions"] = {}  # timings changed: regenerate caption lines
                 clip.pop("plan_cache", None)
                 clip.pop("extras", None)
+                clip.pop("cover_cache", None)
             clip["start"], clip["end"] = round(start, 2), round(end, 2)
         for key in ("title", "hook"):
             if key in changes:
                 clip[key] = str(changes[key])[:150]
+        if "cover_text" in changes:
+            clip["cover_text"] = re.sub(r"\s+", " ", str(changes["cover_text"])).strip()[:60]
         if "selected" in changes:
             clip["selected"] = bool(changes["selected"])
         save(project)
@@ -408,11 +412,15 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             word_lines, line_texts = reels.map_lines(word_lines, timeline, line_texts)
     else:
         words, word_lines, line_texts = [], [], None
-    build_ass(words, ass, clip_len=out_len, style=opts["style"],
-              hook=hook, hook_seconds=out_len if opts["top_text"] == "always" else opts["hook_seconds"],
-              line_texts=line_texts, lines=word_lines, size_pct=opts["caption_size"], pos_pct=opts["caption_pos"],
-              words_per_line=opts["words_per_line"], uppercase=opts["uppercase"], highlight=opts["highlight"],
-              show_captions=opts["captions"], keyword_colour=opts["keyword_colour"] if opts["keyword_pop"] else None)
+    def make_ass(pos_pct: float) -> None:
+        build_ass(words, ass, clip_len=out_len, style=opts["style"],
+                  hook=hook, hook_seconds=out_len if opts["top_text"] == "always" else opts["hook_seconds"],
+                  line_texts=line_texts, lines=word_lines, size_pct=opts["caption_size"], pos_pct=pos_pct,
+                  words_per_line=opts["words_per_line"], uppercase=opts["uppercase"], highlight=opts["highlight"],
+                  show_captions=opts["captions"],
+                  keyword_colour=opts["keyword_colour"] if opts["keyword_pop"] else None)
+
+    make_ass(opts["caption_pos"])
     zoom_start, zoom_toggles = reels.zoom_plan(timeline, reels.map_words(src_words, timeline))
     edit = {"segments": segments, "cold": cold, "zoom": reels.ZOOMS[opts["punch_zoom"]], "zoom_start": zoom_start,
             "zoom_toggles": zoom_toggles, "bar": opts["highlight"] if opts["progress_bar"] else None,
@@ -436,31 +444,36 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         plan = cached["plan"]
         ctx.progress(12, "Reusing face framing from the last export...")
     else:
-        face_src, face_headers = video_src, headers
-        if src["kind"] == "url" and opts["layout"] in ("auto", "face"):
-            try:  # a 360p stream is plenty for face tracking and much lighter to decode
-                small = youtube.stream_urls(src["url"], "faces")
-                if small["width"] and small["height"] and abs(small["width"] / small["height"] - w / max(1, h)) < 0.05:
-                    face_src, face_headers = small["video"], small.get("headers")
-            except youtube.YouTubeError as exc:
-                log.info("Small stream for face tracking unavailable: %s", exc)
+        face_src, face_headers = _face_source(src, video_src, headers, w, h) if opts["layout"] in ("auto", "face") \
+            else (video_src, headers)
         plan = reframe.plan(face_src, clip["start"], clip["end"], w, h, project.get("scenes", []), opts["layout"],
                             headers=face_headers, tracking=opts["tracking"])
     ctx.check_cancel()
+    if opts["captions"] and plan.get("layout") == "fit" and w > h:
+        pos = fit_caption_pos(opts["caption_pos"], opts["caption_size"], w, h)
+        if pos != opts["caption_pos"]:
+            make_ass(pos)  # keep our captions off the picture (it may carry its own subtitles)
 
     out_dir = EXPORTS_DIR / pid
     out_dir.mkdir(parents=True, exist_ok=True)
     index = next(i for i, c in enumerate(project["clips"]) if c["id"] == clip_id) + 1
     out = out_dir / f"{index:02d}_{_slug(clip.get('title') or 'clip')}_{clip_id}.mp4"
+    cover = None
+    if opts["cover"] == "designed":
+        cover = _designed_cover(ctx, pid, clip_id, opts, script, src=src, video_src=video_src, headers=headers,
+                                w=w, h=h, plan=plan, cold=cold, out_jpg=out.with_suffix(".jpg"))
+    intro = cover if cover and opts["cover_intro"] else None
     render(video_src=video_src, audio_src=audio_src, start=clip["start"], end=clip["end"], plan=plan,
            ass_path=ass, out_path=out, workdir=work, headers=headers, loudnorm=opts["loudnorm"],
-           resolution=opts["resolution"], quality=opts["quality"], edit=edit, music_file=music,
-           progress=lambda p, m: ctx.progress(15 + p * 0.85, m))
-    cover = None
-    if opts["cover"]:
+           resolution=opts["resolution"], quality=opts["quality"], edit=edit, music_file=music, intro_image=intro,
+           progress=lambda p, m: ctx.progress(18 + p * 0.8, m))
+    if opts["cover"] == "frame":
         cover = save_cover(out, out.with_suffix(".jpg"), at=min(1.2, out_len / 2))
-    else:
+    elif opts["cover"] == "off":
         out.with_suffix(".jpg").unlink(missing_ok=True)
+    if cover and opts["cover_embed"]:
+        ctx.progress(99, "Embedding the cover...")
+        covers.embed_cover(out, cover)
 
     with _lock:
         project = load(pid)
@@ -473,11 +486,117 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         c["render"] = {"file": out.name, "url": f"/exports/{pid}/{out.name}", "at": time.time(),
                        "layout": plan.get("layout"), "script": script if opts["captions"] else "none",
                        "style": opts["style"], "resolution": opts["resolution"],
-                       "size_mb": round(out.stat().st_size / 1048576, 2), "seconds": out_len,
+                       "size_mb": round(out.stat().st_size / 1048576, 2),
+                       "seconds": round(out_len + (0.1 if intro else 0), 2),
                        "cold_open": bool(cold), "cuts": len(segments) - 1,
                        "cover": f"/exports/{pid}/{cover.name}" if cover else None}
         save(project)
     ctx.progress(100, f"Exported {out.name}")
+    return c["render"]
+
+
+def fit_caption_pos(pos_pct: float, size_pct: float, w: int, h: int) -> float:
+    """With "full frame + blur" the picture is a strip across the middle; move captions that would sit on it
+    into the blurred area just below (height in % of the frame, measured from the bottom)."""
+    picture = 1080 * h / w / 1920                    # picture height as a share of the 9:16 frame
+    bottom = (1 - picture) / 2 * 100                 # where the picture starts, from the bottom
+    text = 7.5 * size_pct / 100                      # one caption line incl. outline, in %
+    if pos_pct >= bottom + picture * 100 or pos_pct + text <= bottom:
+        return pos_pct                               # already clear of the picture
+    return round(max(3.0, bottom - text - 1.5), 1)
+
+
+def _face_source(src: dict, video_src: str, headers: dict | None, w: int, h: int) -> tuple[str, dict | None]:
+    """A 360p stream is plenty for finding faces and much lighter to decode than the export stream."""
+    if src["kind"] == "url":
+        try:
+            small = youtube.stream_urls(src["url"], "faces")
+            if small["width"] and small["height"] and abs(small["width"] / small["height"] - w / max(1, h)) < 0.05:
+                return small["video"], small.get("headers")
+        except youtube.YouTubeError as exc:
+            log.info("Small stream for face tracking unavailable: %s", exc)
+    return video_src, headers
+
+
+def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src: dict, video_src: str,
+                    headers: dict | None, w: int, h: int, plan: dict, cold, out_jpg: Path,
+                    next_face: bool = False) -> Path | None:
+    """Best face moment + bold cover title -> JPG. Face candidates and the AI title are cached on the clip."""
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    a0, b0 = clip["start"], clip["end"]
+    key = [a0, b0, w, h]
+    cache = clip.get("cover_cache") or {}
+    if cache.get("key") != key:
+        ctx.progress(13, "Finding the best face for the cover...")
+        face_src, face_headers = _face_source(src, video_src, headers, w, h)
+        try:
+            cands = covers.candidates(face_src, a0, b0 - a0, w, h, face_headers, prefer=tuple(cold) if cold else None)
+        except MediaError as exc:
+            log.warning("Cover frame search failed: %s", exc)
+            cands = []
+        cache = {"key": key, "cands": cands, "pick": 0}
+    elif next_face and cache.get("cands"):
+        cache["pick"] = (cache.get("pick", 0) + 1) % len(cache["cands"])
+    text = clip.get("cover_text")
+    if text is None:  # first time: the AI writes it (an empty string means "no title")
+        ctx.progress(15, "Writing the cover title...")
+        got = covers.cover_title(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""),
+                                 project.get("language") or "", script)
+        words = got["text"]
+        if script == "roman" and has_devanagari(words):
+            words = languages_ai.roman_texts([words])[0]
+        emph = got.get("emphasis", "")
+        if emph and emph in words.split():
+            words = " ".join(f"*{x}*" if x == emph else x for x in words.split())
+        text = words[:60]
+    with _lock:
+        fresh = load(pid)
+        c = _find_clip(fresh, clip_id)
+        c["cover_cache"], c["cover_text"] = cache, text
+        save(fresh)
+    cands = cache.get("cands") or []
+    face = cands[cache.get("pick", 0) % len(cands)] if cands else None
+    clip_t = face["t"] if face else (cold[0] + 0.4 if cold else min(1.2, (b0 - a0) / 2))
+    out_w, out_h = SIZES.get(str(opts["resolution"]), SIZES["1080"])
+    ctx.progress(17, "Designing the cover...")
+    return covers.make_cover(video_src=video_src, headers=headers, at=a0 + clip_t, face=face, src_w=w, src_h=h,
+                             plan=plan, clip_t=clip_t, out_w=out_w, out_h=out_h, title=text, emphasis="",
+                             colour=opts["highlight"], workdir=_dir(pid) / "work", out_path=out_jpg)
+
+
+def new_cover(ctx, pid: str, clip_id: str, next_face: bool = False) -> dict:
+    """Redo only the cover of an exported clip (another face, or new cover text) and re-embed it."""
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    r = clip.get("render")
+    out = EXPORTS_DIR / pid / Path((r or {}).get("file", "")).name
+    if not r or not out.is_file():
+        raise ProjectError("Export the clip first")
+    opts = normalise_options(project["options"])
+    src = project["source"]
+    if src["kind"] == "url":
+        urls = youtube.stream_urls(src["url"], "render")
+        video_src, headers = urls["video"], urls.get("headers")
+        w, h = urls["width"] or src.get("width", 0), urls["height"] or src.get("height", 0)
+    else:
+        video_src, headers, w, h = src["path"], None, src["width"], src["height"]
+    plan = (clip.get("plan_cache") or {}).get("plan") or {"layout": "fit"}
+    cold = (clip.get("extras") or {}).get("cold") if opts["cold_open"] else None
+    cover = _designed_cover(ctx, pid, clip_id, opts, resolve_script(project, opts["script"]), src=src,
+                            video_src=video_src, headers=headers, w=w, h=h, plan=plan, cold=cold,
+                            out_jpg=out.with_suffix(".jpg"), next_face=next_face)
+    if not cover:
+        raise ProjectError("Could not make the cover image")
+    if opts["cover_embed"]:
+        covers.embed_cover(out, cover)
+    with _lock:
+        fresh = load(pid)
+        c = _find_clip(fresh, clip_id)
+        c["render"].update({"cover": f"/exports/{pid}/{cover.name}", "at": time.time(),
+                            "size_mb": round(out.stat().st_size / 1048576, 2)})
+        save(fresh)
+    ctx.progress(100, "Cover updated")
     return c["render"]
 
 

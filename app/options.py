@@ -76,8 +76,14 @@ OPTION_SCHEMA: list[dict] = [
      "options": {"off": "Off", "subtle": "Subtle (6%)", "strong": "Strong (12%)"}, "default": "subtle"},
     {"key": "progress_bar", "group": "Reels boost", "stage": "export", "type": "toggle",
      "label": "Progress bar at the top", "default": True},
-    {"key": "cover", "group": "Reels boost", "stage": "export", "type": "toggle",
-     "label": "Save a cover image (JPG) with each export", "default": True},
+    {"key": "cover", "group": "Reels boost", "stage": "export", "type": "select",
+     "label": "Cover image (JPG saved next to each export)",
+     "options": {"designed": "Designed: best face + bold title", "frame": "Plain frame from the clip", "off": "Off"},
+     "default": "designed"},
+    {"key": "cover_embed", "group": "Reels boost", "stage": "export", "type": "toggle",
+     "label": "Embed the cover in the MP4 (gallery / WhatsApp thumbnail)", "default": True},
+    {"key": "cover_intro", "group": "Reels boost", "stage": "export", "type": "toggle",
+     "label": "Show the designed cover as the first frame (Shorts / Instagram frame picker)", "default": False},
     {"key": "music_file", "group": "Reels boost", "stage": "export", "type": "text", "max_len": 300,
      "label": "Background music (full path to an MP3/M4A you have the rights to)",
      "placeholder": "e.g. D:\\Music\\beat.mp3 (leave empty for none)", "default": ""},
@@ -101,7 +107,7 @@ OPTION_SCHEMA: list[dict] = [
 
 # One click in a project's Settings tab: the catchy Reels look (these are also the defaults for new projects).
 REELS_KEYS = ("min_len", "max_len", "caption_size", "caption_pos", "words_per_line", "top_text", "keyword_pop",
-              "trim_silence", "cold_open", "tight_end", "punch_zoom", "progress_bar", "cover", "captions")
+              "trim_silence", "cold_open", "tight_end", "punch_zoom", "progress_bar", "cover", "cover_embed", "captions")
 
 SCHEMA = {o["key"]: o for o in OPTION_SCHEMA}
 DEFAULTS = {o["key"]: o["default"] for o in OPTION_SCHEMA}
@@ -117,6 +123,8 @@ def normalise(raw: dict | None) -> dict:
         raw["min_len"], raw["max_len"] = LENGTH_PRESETS[raw["length"]]
     if "top_text" not in raw and "hook" in raw:  # older projects had an on/off hook switch
         raw["top_text"] = "intro" if str(raw["hook"]).lower() in ("1", "true", "yes", "on") else "off"
+    if isinstance(raw.get("cover"), bool) or str(raw.get("cover")).lower() in ("true", "false"):  # was on/off
+        raw["cover"] = "designed" if str(raw["cover"]).lower() == "true" else "off"
     if raw.get("style") == "neon" and not _HEX.match(str(raw.get("highlight", ""))):
         raw["highlight"] = "#33ff66"
     out = {}

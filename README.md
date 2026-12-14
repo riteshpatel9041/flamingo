@@ -46,8 +46,14 @@ picked by the built-in scorer.
 | Punch-in zooms | Zoom flips at every cut and about every 4–5 s of speech, which hides jump cuts and keeps the frame moving |
 | Key-word pop | The AI marks the punchy words (numbers, money, names, big claims); they stay coloured and larger |
 | Progress bar | A thin bar fills across the top as the clip plays |
-| Cover image | A JPG of the finished clip (with its top text) is saved next to the MP4 |
+| Designed cover | Picks the best moment: a real, front-facing, sharp, unclipped face (smiles score higher, the cold-open line is preferred). Punches in, boosts contrast and adds 2–4 bold AI words with one coloured word, inside the middle 3:4 area your profile grid shows. Saved as a JPG and embedded in the MP4, so phone galleries and WhatsApp show it as the thumbnail |
 | Music | Optional: your own track, looped, faded out and ducked under speech. Use only music you have the rights to. |
+
+### Using the cover
+
+- **Instagram:** when posting, tap *Edit cover → Add from camera roll* and pick the JPG. Instagram ignores the cover stored inside the MP4.
+- **YouTube Shorts and Instagram's frame picker:** turn on *Show the designed cover as the first frame*. It appears for 0.1 s, so it is there to pick but barely visible while watching.
+- **Change it:** edit the *Cover text* on the clip card (wrap a word in `*stars*` to colour it), then **↻ Update cover**. **🎲 Next face** tries the next-best moment. Neither needs a full re-export.
 
 ## Settings you can change
 
@@ -60,8 +66,8 @@ Each project has a **⚙ Settings** tab with a live phone preview. **★ Use as 
 | Find clips (needs Re-analyse) | spoken language, clip length (presets or any 5–180 s range), max clips (1–30), "Look for" topic |
 | Captions | on/off (also in the sidebar), script, style, active-word colour, text size, height from bottom, words per line, CAPS, key-word pop and its colour |
 | Top text | off, first few seconds, or the whole clip (a permanent heading); shows the hook line or the clip title; seconds on screen |
-| Reels boost | cut dead air (off / natural / tight), cold open, end right after the last word, punch-in zooms (off / subtle / strong), progress bar, cover image, background music (your own MP3/M4A, ducked under speech) and its volume |
-| Framing | auto / follow face / fit with blurred background, tracking smooth / normal / fast |
+| Reels boost | cut dead air (off / natural / tight), cold open, end right after the last word, punch-in zooms (off / subtle / strong), progress bar, cover (designed / plain frame / off), embed the cover in the MP4, cover as the first frame, background music (your own MP3/M4A, ducked under speech) and its volume |
+| Framing | auto / follow face / full frame + blur (best when the video has its own subtitles: they stay whole, and captions move below the picture), tracking smooth / normal / fast |
 | Output | 1080×1920 or 720×1280; quality High (~10 Mbps), Balanced (~6 Mbps), Small (~3.5 Mbps); loudness |
 
 You can also add your own clip (＋ Add clip), type exact start and end times on any clip, and delete clips.
@@ -104,6 +110,7 @@ app/
   highlights.py    AI picker + heuristic scorer
   options.py       every per-project setting (one schema drives the UI and the checks)
   reels.py         Reels boost: pause cuts, cold open, zoom timing, AI key words
+  cover.py         designed covers: best face frame, AI cover title, embedding
   llm.py           Gemini / Groq / OpenAI-compatible JSON calls
   language.py      sentences, caption lines, Devanagari→Roman fallback
   languages_ai.py  AI transliteration (Hinglish) and translation
