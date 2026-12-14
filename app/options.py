@@ -21,6 +21,8 @@ LAYOUTS = {"auto": "Auto (face track / blur)", "face": "Always face track", "cen
            "blur": "Full frame + blur"}
 
 # Quick picks for clip length (seconds)
+OWN_SUBS = {"fit_off": "Show the full frame, skip our captions", "fit": "Show the full frame, our captions below",
+            "off": "Don't check"}
 TOP_TEXT = {"off": "Off", "intro": "First few seconds", "always": "Whole clip (stays on screen)"}
 LENGTH_PRESETS = {"short": (15, 35), "medium": (30, 60), "long": (55, 90), "extended": (90, 180)}
 
@@ -92,6 +94,9 @@ OPTION_SCHEMA: list[dict] = [
     # ---- framing
     {"key": "layout", "group": "Framing", "stage": "export", "type": "select", "label": "9:16 framing",
      "options": LAYOUTS, "default": "auto"},
+    {"key": "own_subs", "group": "Framing", "stage": "export", "type": "select",
+     "label": "Video has its own subtitles (Auto framing)",
+     "options": OWN_SUBS, "default": "fit_off"},
     {"key": "tracking", "group": "Framing", "stage": "export", "type": "select", "label": "Face tracking",
      "options": {"smooth": "Smooth (calm camera)", "normal": "Normal", "fast": "Fast (follows quickly)"},
      "default": "normal"},

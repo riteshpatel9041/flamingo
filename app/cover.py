@@ -129,6 +129,41 @@ def cover_title(title: str, hook: str, text: str, language: str, script: str) ->
     return {"text": " ".join(words), "emphasis": max(words, key=len) if words else ""}
 
 
+def ideas(title: str, hook: str, text: str, language: str, script: str) -> dict:
+    """Three hook lines and three cover titles (`*word*` marks the coloured word) for the user to pick from."""
+    from app.highlights import _script_instruction
+    prompt = (f"Reel title: {title}\nCurrent hook: {hook}\nWhat is said: {text[:1500]}\n\n"
+              "Give 3 options of each, every option a different angle (a question, a bold claim, a surprising fact):\n"
+              "- hooks: the text shown at the top of the Reel, 3-8 words, makes people keep watching.\n"
+              "- covers: the cover thumbnail text, 2-4 big bold words that make people tap. Put *asterisks* around "
+              "the one word to colour.\nNo emoji. Do not repeat the current hook. "
+              f"{_script_instruction(language, script).replace('title and hook', 'them')} "
+              'Return {"hooks": [str, str, str], "covers": [str, str, str]}')
+    reply, _ = llm.ask_json("You write viral short-video hooks and thumbnails. Reply with JSON only.", prompt,
+                            max_tokens=700, temperature=0.9)
+    reply = reply if isinstance(reply, dict) else {}
+
+    def pick(key: str, lo: int, hi: int, limit: int) -> list[str]:
+        out: list[str] = []
+        for item in reply.get(key) or []:
+            t = clean_text(str(item))[:limit]
+            n = len(t.replace("*", " ").split())
+            if lo <= n <= hi and t.lower() not in (o.lower() for o in out) and t.lower() != hook.lower().strip():
+                out.append(t)
+        return out[:3]
+    covers = [c if "*" in c else _mark(c) for c in pick("covers", 1, 6, 60)]
+    return {"hooks": pick("hooks", 2, 12, 80), "covers": covers}
+
+
+def _mark(text: str, emphasis: str = "") -> str:
+    """`*word*` around the word to colour (the given one, else the longest)."""
+    words = text.split()
+    if not words:
+        return text
+    target = next((w for w in words if emphasis and _bare(w) == _bare(emphasis)), max(words, key=len))
+    return " ".join(f"*{w}*" if w is target else w for w in words)
+
+
 def _emphasis(text: str, emphasis: str) -> tuple[str, str]:
     """`*word*` in the user's text picks the coloured word; otherwise the given one (or the longest)."""
     m = re.search(r"\*([^*]+)\*", text)

@@ -305,6 +305,22 @@ async def redo_cover(pid: str, cid: str, body: dict):
     return {"job": job.public()}
 
 
+@app.post("/api/projects/{pid}/clips/{cid}/ideas")
+async def clip_ideas(pid: str, cid: str):
+    """3 hook lines and 3 cover titles from the AI, to pick from on the clip card."""
+    return await run_in_threadpool(projects.clip_ideas, pid, cid)
+
+
+@app.post("/api/projects/{pid}/clips/{cid}/preview")
+async def preview_clip(pid: str, cid: str):
+    """Quick 540p render of the final cut (same edit, captions and framing) to check before exporting."""
+    project = await run_in_threadpool(projects.load, pid)
+    clip = projects._find_clip(project, cid)
+    job = jobs.submit("render", f"Preview of “{(clip.get('title') or 'clip')[:50]}”",
+                      lambda ctx: projects.render_clip(ctx, pid, cid, preview=True), project_id=pid)
+    return {"job": job.public()}
+
+
 @app.get("/api/projects/{pid}/media")
 async def source_media(pid: str):
     project = await run_in_threadpool(projects.load, pid)

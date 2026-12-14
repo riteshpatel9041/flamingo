@@ -15,9 +15,10 @@ from app.reframe import crop_x_expr
 log = logging.getLogger("flamingo")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OUT_W, OUT_H = 1080, 1920
-SIZES = {"1080": (1080, 1920), "720": (720, 1280)}
+SIZES = {"1080": (1080, 1920), "720": (720, 1280), "540": (540, 960)}  # 540: quick preview
 # (NVENC cq, x264 crf, max bitrate). Shorts/Reels/TikTok re-encode uploads to ~4-6 Mbps, so more is wasted.
-QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "6M"), "small": (29, 27, "3500K")}
+QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "6M"), "small": (29, 27, "3500K"),
+           "preview": (30, 28, "2500K")}  # quick preview: fastest encoder settings
 
 INTRO = 0.1  # seconds the cover shows as the first frame
 
@@ -234,15 +235,19 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
         cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
                *inputs, "-filter_complex", graph, "-map", "[v]", *(["-map", "[a]"] if a_main else []),
                "-t", f"{dur:.3f}"]
-        if enc == "nvenc":
+        fast = quality == "preview"
+        if enc == "nvenc" and fast:
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", maxrate, "-bufsize", bufsize]
+        elif enc == "nvenc":
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
                     "-maxrate", maxrate, "-bufsize", bufsize, "-profile:v", "high",
                     "-spatial-aq", "1", "-temporal-aq", "1", "-rc-lookahead", "20"]
         else:
-            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-maxrate", maxrate,
+            cmd += ["-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast", "-crf", str(crf), "-maxrate", maxrate,
                     "-bufsize", bufsize, "-profile:v", "high", "-threads", "4"]
         cmd += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", str(part)]
+                "-c:a", "aac", "-b:a", "128k" if fast else "160k", "-ar", "48000", "-movflags", "+faststart", str(part)]
         progress(0, f"Rendering ({'GPU NVENC' if enc == 'nvenc' else 'CPU x264'})...")
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=_NO_WINDOW, text=True, encoding="utf-8", errors="replace")

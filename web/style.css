@@ -173,3 +173,13 @@ input[type=color] { padding: 2px; height: 36px; cursor: pointer; }
 
 .phone .ph-bar { position: absolute; top: 0; left: 0; height: 4px; width: 62%; border-radius: 0 2px 2px 0; }
 .rendered img.cover { width: 120px; aspect-ratio: 9/16; object-fit: cover; border-radius: 6px; display: block; }
+
+.rendered.quickcut { background: rgba(255, 229, 0, 0.04); }
+.rendered.quickcut .muted { opacity: 0.75; }
+.ideas { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.idea-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.idea-row .lbl { font-size: 11px; color: var(--muted); margin: 0; }
+.idea-chip { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: inherit; text-align: left; }
+.idea-chip:hover { border-color: #ffe500; }
+.idea-chip.on { border-color: #ffe500; background: rgba(255, 229, 0, 0.12); }

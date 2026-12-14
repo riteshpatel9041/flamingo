@@ -104,6 +104,7 @@ def update_clip(pid: str, clip_id: str, changes: dict) -> dict:
                 clip.pop("plan_cache", None)
                 clip.pop("extras", None)
                 clip.pop("cover_cache", None)
+                clip.pop("preview", None)
             clip["start"], clip["end"] = round(start, 2), round(end, 2)
         for key in ("title", "hook"):
             if key in changes:
@@ -292,15 +293,16 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
     """Caption lines [{s, e, text}] (clip-relative) for a script; generated once and cached on the clip."""
     script = resolve_script(project, script)
     cached = (clip.get("captions") or {}).get(script)
-    if cached:
+    if cached and not (is_rough(cached) and languages_ai.llm.available()):
         return cached
     words_all = words_all if words_all is not None else load_words(project["id"])
     a, b = clip["start"], clip["end"]
     words = [{"w": w["w"], "s": round(max(0.0, w["s"] - a), 3), "e": round(min(b, w["e"]) - a, 3)}
              for w in words_all if w["e"] > a + 0.05 and w["s"] < b - 0.05]
     o = normalise_options(project["options"])
+    rough = False
     if script == "roman":
-        words = languages_ai.to_roman(words)
+        words, rough = languages_ai.roman_words(words)
     if script == "english":
         groups = group_caption_lines(words, max_words=5, max_chars=34)
         texts = languages_ai.translate_lines(groups)
@@ -309,8 +311,16 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
         lines = [{"s": g[0]["s"], "e": g[-1]["e"], "text": t, "translated": True} for g, t in zip(groups, texts) if g]
     else:
         lines = lines_for_editing(words, o["style"], o["words_per_line"])
+    if rough:  # the AI was unavailable: letter-by-letter spelling, tried again with AI next time
+        for ln in lines:
+            ln["rough"] = True
     clip.setdefault("captions", {})[script] = lines
     return lines
+
+
+def is_rough(lines: list[dict]) -> bool:
+    """Captions spelled by the offline rules (not the AI) that nobody has edited yet."""
+    return any(ln.get("rough") for ln in lines) and not any(ln.get("edited") for ln in lines)
 
 
 def set_caption_lines(pid: str, clip_id: str, script: str, lines: list[dict]) -> list[dict]:
@@ -331,6 +341,8 @@ def set_caption_lines(pid: str, clip_id: str, script: str, lines: list[dict]) ->
                 if ln.get("edited") or str(ln.get("text", "")).split() != [w.get("w") for w in ln.get("words") or []
                                                                             if isinstance(w, dict)]:
                     item["edited"] = True
+                elif ln.get("rough"):
+                    item["rough"] = True
                 if isinstance(ln.get("words"), list):
                     item["words"] = [{"w": str(w.get("w", "")), "s": float(w.get("s", s)), "e": float(w.get("e", e))}
                                      for w in ln["words"] if isinstance(w, dict)]
@@ -349,10 +361,14 @@ def _slug(text: str, n: int = 40) -> str:
     return (text[:n] or "clip").rstrip("_")
 
 
-def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None = None) -> dict:
+def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None = None, preview: bool = False) -> dict:
+    """Export a clip. `preview`: the same edit, fast and small (540p, small web stream, no cover), for checking
+    timing and captions; it leaves the real export alone and saves the face framing for it."""
     project = load(pid)
     clip = _find_clip(project, clip_id)
     opts = normalise_options(dict(project["options"], **{k: v for k, v in (overrides or {}).items() if v is not None}))
+    if preview:
+        opts.update(resolution="540", quality="preview", loudnorm=False)
     src = project["source"]
     work = _dir(pid) / "work"
     work.mkdir(parents=True, exist_ok=True)
@@ -395,7 +411,9 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         lines = caption_lines(project, clip, script)
         with _lock:  # persist generated caption cache without clobbering concurrent edits
             fresh = load(pid)
-            _find_clip(fresh, clip_id).setdefault("captions", {}).setdefault(script, lines)
+            caps = _find_clip(fresh, clip_id).setdefault("captions", {})
+            if not caps.get(script) or is_rough(caps[script]):
+                caps[script] = lines
             save(fresh)
         translated = any(ln.get("translated") for ln in lines)
         word_lines = lines_from_edits(lines)
@@ -412,12 +430,14 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             word_lines, line_texts = reels.map_lines(word_lines, timeline, line_texts)
     else:
         words, word_lines, line_texts = [], [], None
+    show = {"captions": opts["captions"]}
+
     def make_ass(pos_pct: float) -> None:
         build_ass(words, ass, clip_len=out_len, style=opts["style"],
                   hook=hook, hook_seconds=out_len if opts["top_text"] == "always" else opts["hook_seconds"],
                   line_texts=line_texts, lines=word_lines, size_pct=opts["caption_size"], pos_pct=pos_pct,
                   words_per_line=opts["words_per_line"], uppercase=opts["uppercase"], highlight=opts["highlight"],
-                  show_captions=opts["captions"],
+                  show_captions=show["captions"],
                   keyword_colour=opts["keyword_colour"] if opts["keyword_pop"] else None)
 
     make_ass(opts["caption_pos"])
@@ -438,7 +458,8 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         video_src = audio_src = src["path"]
         w, h = src["width"], src["height"]
     # Face tracking is the slow part; reuse it when only captions / output settings changed.
-    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h]
+    check_subs = opts["layout"] == "auto" and opts["own_subs"] != "off"
+    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h] + ([True] if check_subs else [])
     cached = clip.get("plan_cache") or {}
     if cached.get("key") == plan_key:
         plan = cached["plan"]
@@ -447,9 +468,13 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         face_src, face_headers = _face_source(src, video_src, headers, w, h) if opts["layout"] in ("auto", "face") \
             else (video_src, headers)
         plan = reframe.plan(face_src, clip["start"], clip["end"], w, h, project.get("scenes", []), opts["layout"],
-                            headers=face_headers, tracking=opts["tracking"])
+                            headers=face_headers, tracking=opts["tracking"], check_subtitles=check_subs)
     ctx.check_cancel()
-    if opts["captions"] and plan.get("layout") == "fit" and w > h:
+    own_subs = bool(plan.get("own_subs")) and check_subs
+    if own_subs and opts["own_subs"] == "fit_off" and show["captions"]:
+        show["captions"] = False  # the video already has subtitles: two sets of text look busy
+        make_ass(opts["caption_pos"])
+    if show["captions"] and plan.get("layout") == "fit" and w > h:
         pos = fit_caption_pos(opts["caption_pos"], opts["caption_size"], w, h)
         if pos != opts["caption_pos"]:
             make_ass(pos)  # keep our captions off the picture (it may carry its own subtitles)
@@ -458,6 +483,14 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     out_dir.mkdir(parents=True, exist_ok=True)
     index = next(i for i, c in enumerate(project["clips"]) if c["id"] == clip_id) + 1
     out = out_dir / f"{index:02d}_{_slug(clip.get('title') or 'clip')}_{clip_id}.mp4"
+    render_plan = plan
+    if preview:
+        out = out_dir / f"preview_{clip_id}.mp4"
+        if src["kind"] == "url":  # the small stream is much quicker to fetch and decode
+            video_src, headers, render_plan = _small_stream(src, video_src, headers, w, h, plan)
+        return _render_preview(ctx, pid, clip_id, span=(clip["start"], clip["end"]), video_src=video_src, audio_src=audio_src, plan=render_plan,
+                               ass=ass, out=out, work=work, headers=headers, opts=opts, edit=edit, music=music,
+                               out_len=out_len, plan_key=plan_key, full_plan=plan, own_subs=own_subs)
     cover = None
     if opts["cover"] == "designed":
         cover = _designed_cover(ctx, pid, clip_id, opts, script, src=src, video_src=video_src, headers=headers,
@@ -484,7 +517,8 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             (out_dir / Path(old).name).unlink(missing_ok=True)
             (out_dir / Path(old).name).with_suffix(".jpg").unlink(missing_ok=True)
         c["render"] = {"file": out.name, "url": f"/exports/{pid}/{out.name}", "at": time.time(),
-                       "layout": plan.get("layout"), "script": script if opts["captions"] else "none",
+                       "layout": plan.get("layout"), "script": script if show["captions"] else "none",
+                       "own_subs": own_subs,
                        "style": opts["style"], "resolution": opts["resolution"],
                        "size_mb": round(out.stat().st_size / 1048576, 2),
                        "seconds": round(out_len + (0.1 if intro else 0), 2),
@@ -504,6 +538,74 @@ def fit_caption_pos(pos_pct: float, size_pct: float, w: int, h: int) -> float:
     if pos_pct >= bottom + picture * 100 or pos_pct + text <= bottom:
         return pos_pct                               # already clear of the picture
     return round(max(3.0, bottom - text - 1.5), 1)
+
+
+def _small_stream(src: dict, video_src: str, headers: dict | None, w: int, h: int, plan: dict):
+    """(video, headers, plan) for the <=360p web stream, with the framing scaled to its size."""
+    try:
+        small = youtube.stream_urls(src["url"], "faces")
+    except youtube.YouTubeError as exc:
+        log.info("Small stream for the preview unavailable: %s", exc)
+        return video_src, headers, plan
+    sw, sh = small.get("width") or 0, small.get("height") or 0
+    if not (sw and sh and w and h and abs(sw / sh - w / h) < 0.05):
+        return video_src, headers, plan
+    return small["video"], small.get("headers"), scale_plan(plan, sw / w)
+
+
+def scale_plan(plan: dict, k: float) -> dict:
+    """A framing plan for the same video at another size (crop sizes and positions are in source pixels)."""
+    if plan.get("layout") != "crop" or abs(k - 1) < 1e-6:
+        return plan
+    out = dict(plan)
+    out["crop_w"] = max(2, int(round(plan["crop_w"] * k / 2)) * 2)
+    out["crop_h"] = max(2, int(round(plan["crop_h"] * k / 2)) * 2)
+    out["pieces"] = [(t0, t1, x0 * k, x1 * k) for t0, t1, x0, x1 in plan["pieces"]]
+    return out
+
+
+def _render_preview(ctx, pid: str, clip_id: str, *, span, video_src, audio_src, plan, ass, out, work, headers, opts,
+                    edit, music, out_len, plan_key, full_plan, own_subs) -> dict:
+    render(video_src=video_src, audio_src=audio_src, start=span[0], end=span[1], plan=plan, ass_path=ass, out_path=out, workdir=work,
+           headers=headers, loudnorm=False, resolution="540", quality="preview", edit=edit, music_file=music,
+           progress=lambda p, m: ctx.progress(18 + p * 0.8, m and m.replace("Rendering", "Quick preview")))
+    with _lock:
+        project = load(pid)
+        c = _find_clip(project, clip_id)
+        c["plan_cache"] = {"key": plan_key, "plan": full_plan}  # the real export reuses this framing
+        c["preview"] = {"url": f"/exports/{pid}/{out.name}", "at": time.time(), "seconds": round(out_len, 2),
+                        "layout": full_plan.get("layout"), "own_subs": own_subs,
+                        "size_mb": round(out.stat().st_size / 1048576, 2)}
+        save(project)
+    ctx.progress(100, "Preview ready")
+    return c["preview"]
+
+
+def clip_ideas(pid: str, clip_id: str) -> dict:
+    """Ask the AI for 3 hook lines and 3 cover titles; kept on the clip until asked again."""
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    from app import llm
+    if not llm.available():
+        raise ProjectError("Ideas need an AI key (Gemini or Groq) in Settings")
+    script = resolve_script(project, project["options"].get("script"))
+    try:
+        got = covers.ideas(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""),
+                           project.get("language") or "", script)
+    except llm.LLMError as exc:
+        raise ProjectError(f"The AI couldn't write ideas right now: {exc}") from exc
+    if script == "roman":
+        for key in ("hooks", "covers"):
+            if any(has_devanagari(t) for t in got[key]):
+                got[key] = languages_ai.roman_texts(got[key])
+    if not got["hooks"] and not got["covers"]:
+        raise ProjectError("The AI reply had no usable ideas. Try again.")
+    with _lock:
+        fresh = load(pid)
+        c = _find_clip(fresh, clip_id)
+        c["ideas"] = got
+        save(fresh)
+    return got
 
 
 def _face_source(src: dict, video_src: str, headers: dict | None, w: int, h: int) -> tuple[str, dict | None]:
@@ -547,8 +649,8 @@ def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src
         if script == "roman" and has_devanagari(words):
             words = languages_ai.roman_texts([words])[0]
         emph = got.get("emphasis", "")
-        if emph and emph in words.split():
-            words = " ".join(f"*{x}*" if x == emph else x for x in words.split())
+        if emph and any(covers._bare(x) == covers._bare(emph) for x in words.split()):
+            words = covers._mark(words, emph)
         text = words[:60]
     with _lock:
         fresh = load(pid)

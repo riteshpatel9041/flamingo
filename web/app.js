@@ -199,7 +199,7 @@ function connectEvents() {
     const finished = ["done", "error", "cancelled"].includes(job.status);
     if (finished && prev?.status !== job.status) {
       if (job.status === "error") toast(job.message, true);
-      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready!" : (job.label || "").startsWith("Cover") ? "Cover updated ✔" : "Clip exported ✔");
+      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready!" : (job.label || "").startsWith("Cover") ? "Cover updated ✔" : (job.label || "").startsWith("Preview") ? "Preview ready ✔" : "Clip exported ✔");
       setTimeout(() => { state.jobs.delete(job.id); renderJobs(); }, job.status === "error" ? 8000 : 2500);
       loadProjects();
       if (job.project_id && job.project_id === state.current) openProject(state.current, true);
@@ -372,6 +372,7 @@ function previewShape() {
 
 function clipCard(c) {
   const r = c.render;
+  const pv = c.preview;
   const o = state.project.options;
   const len = c.end - c.start;
   const outOfRange = len < o.min_len - 1 || len > o.max_len + 1;
@@ -386,6 +387,11 @@ function clipCard(c) {
       <input data-f="hook" value="${esc(c.hook)}" placeholder="Hook line (top text)" title="Hook">
       ${o.cover === "designed" ? `<input data-f="cover_text" value="${esc(c.cover_text || "")}" maxlength="60"
         placeholder="Cover text: AI writes it on export · *word* = coloured" title="Big text on the cover image (2-4 words work best)">` : ""}
+      <div class="ideas">
+        <button class="btn small ghost" data-act="ideas" title="AI writes 3 hook lines${o.cover === "designed" ? " and 3 cover titles" : ""} to pick from">💡 Ideas</button>
+        ${ideaChips(c, "hooks", "hook", "Hook")}
+        ${o.cover === "designed" ? ideaChips(c, "covers", "cover_text", "Cover") : ""}
+      </div>
       <div class="times">
         <div><label class="lbl">Start (s) · ${fmt(c.start)}</label><input type="number" step="0.1" min="0" data-f="start" value="${c.start}"></div>
         <div><label class="lbl">End (s) · ${fmt(c.end)}</label><input type="number" step="0.1" min="0" data-f="end" value="${c.end}"></div>
@@ -398,13 +404,20 @@ function clipCard(c) {
         <span class="spacer"></span>
         <button class="btn small ghost danger" data-act="delete" title="Remove this clip">🗑</button>
         <button class="btn small" data-act="captions">✎ Captions</button>
+        <button class="btn small" data-act="quick" title="Fast low-res render of the final cut (captions, cuts, zooms) to check before exporting">⚡ Preview</button>
         <button class="btn small primary" data-act="render">${r ? "Re-export" : "Export"}</button>
       </div>
     </div>
+    ${pv ? `<div class="rendered quickcut"><video controls preload="metadata" src="${esc(pv.url)}?v=${Math.round(pv.at || 0)}"></video>
+      <div class="info"><b>⚡ Quick preview</b><span>540p check of the final cut, not the export file</span>
+      <span>${(+pv.seconds).toFixed(1)}s · ${esc(pv.layout || "")} · made ${new Date(pv.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+      ${pv.own_subs ? `<span>📝 Video has its own subtitles: full frame</span>` : ""}
+      <span class="muted">Changed a setting? Press ⚡ Preview again.</span></div></div>` : ""}
     ${r ? `<div class="rendered"><video controls preload="metadata" src="${esc(r.url)}?v=${Math.round(r.at || 0)}"></video>
       ${r.cover ? `<a href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" target="_blank" title="Open the cover image"><img class="cover" alt="Cover" src="${esc(r.cover)}?v=${Math.round(r.at || 0)}"></a>` : ""}
       <div class="info"><b>Exported ✔</b><span>${esc(r.file)}</span>
       <span>${r.size_mb} MB · ${esc(r.layout)} · ${esc(r.script)}${r.resolution ? " · " + esc(r.resolution) + "p" : ""}</span>
+      ${r.own_subs ? `<span title="Change this under Framing → Video has its own subtitles">📝 Video has its own subtitles: full frame${r.script === "none" ? ", our captions skipped" : ""}</span>` : ""}
       ${r.seconds ? `<span>${(+r.seconds).toFixed(1)}s${r.cold_open ? " · cold open" : ""}${r.cuts ? ` · ${r.cuts} pause${r.cuts > 1 ? "s" : ""} cut` : ""}</span>` : ""}
       <div class="row"><a class="btn small" href="${esc(r.url)}" download>Download</a>
         ${r.cover ? `<a class="btn small ghost" href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" download title="Cover image for the Reel">🖼 Cover</a>` : ""}</div>
@@ -429,6 +442,16 @@ function bindClip(c) {
   $(".ctext", el).onclick = (e) => e.currentTarget.classList.toggle("open");
   $('[data-act="render"]', el).onclick = () => renderClips([c.id]);
   $('[data-act="captions"]', el).onclick = () => openCaptions(c);
+  $('[data-act="quick"]', el).onclick = () => quickPreview(c);
+  $('[data-act="ideas"]', el).onclick = (e) => getIdeas(c, e.currentTarget);
+  $$("[data-idea]", el).forEach((b) => b.onclick = () => {
+    const inp = $(`[data-f="${b.dataset.idea}"]`, el);
+    if (!inp) return;
+    inp.value = b.dataset.text;
+    inp.dispatchEvent(new Event("change"));
+    $$(`[data-idea="${b.dataset.idea}"]`, el).forEach((x) => x.classList.toggle("on", x === b));
+    if (b.dataset.idea === "cover_text" && c.render) toast("Cover text set. Press ↻ Update cover to apply it.");
+  });
   $('[data-act="delete"]', el).onclick = () => deleteClip(c);
   for (const [act, next] of [["cover", false], ["cover-next", true]]) {
     const b = $(`[data-act="${act}"]`, el);
@@ -444,6 +467,30 @@ async function renderClips(ids) {
     const { jobs } = await api(`/api/projects/${state.current}/render`, { method: "POST", body: { clip_ids: ids } });
     jobs.forEach((j) => state.jobs.set(j.id, j)); renderJobs();
     toast(`Exporting ${ids.length} clip${ids.length > 1 ? "s" : ""}…`);
+  } catch (e) { toast(e.message, true); }
+}
+
+function ideaChips(c, key, field, label) {
+  const list = (c.ideas && c.ideas[key]) || [];
+  if (!list.length) return "";
+  return `<div class="idea-row"><span class="lbl">${label}:</span>${list.map((t) =>
+    `<button class="idea-chip${(c[field] || "") === t ? " on" : ""}" data-idea="${field}" data-text="${esc(t)}" title="Use this">${esc(t)}</button>`).join("")}</div>`;
+}
+
+async function getIdeas(c, btn) {
+  btn.disabled = true; btn.textContent = "💡 Thinking…";
+  try {
+    c.ideas = await api(`/api/projects/${state.current}/clips/${c.id}/ideas`, { method: "POST" });
+    const el = document.querySelector(`[data-clip="${c.id}"]`);
+    el.outerHTML = clipCard(c); bindClip(c);
+  } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "💡 Ideas"; }
+}
+
+async function quickPreview(c) {
+  try {
+    const { job } = await api(`/api/projects/${state.current}/clips/${c.id}/preview`, { method: "POST" });
+    state.jobs.set(job.id, job); renderJobs();
+    toast("Making a quick preview…");
   } catch (e) { toast(e.message, true); }
 }
 

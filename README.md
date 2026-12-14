@@ -48,6 +48,12 @@ picked by the built-in scorer.
 | Progress bar | A thin bar fills across the top as the clip plays |
 | Designed cover | Picks the best moment: a real, front-facing, sharp, unclipped face (smiles score higher, the cold-open line is preferred). Punches in, boosts contrast and adds 2–4 bold AI words with one coloured word, inside the middle 3:4 area your profile grid shows. Saved as a JPG and embedded in the MP4, so phone galleries and WhatsApp show it as the thumbnail |
 | Music | Optional: your own track, looped, faded out and ducked under speech. Use only music you have the rights to. |
+| Its own subtitles | With *Auto* framing, Flamingo looks for burned-in subtitle lines in the lower half of the video (text seen at two or more separate moments). If it finds them, it shows the full frame so they aren't cut off and, by default, skips its own captions. The clip card then says *📝 Video has its own subtitles* |
+
+### Checking a clip before exporting
+
+- **⚡ Preview** renders the final cut (cold open, cuts, zooms, captions, top text) at 540×960 in a few seconds, from the small 360p stream for web videos. It never replaces your export, and the real export reuses its face framing.
+- **💡 Ideas** asks the AI for 3 hook lines and 3 cover titles in the clip's language. Click one to use it; for an exported clip, press **↻ Update cover** afterwards.
 
 ### Using the cover
 
@@ -67,7 +73,7 @@ Each project has a **⚙ Settings** tab with a live phone preview. **★ Use as 
 | Captions | on/off (also in the sidebar), script, style, active-word colour, text size, height from bottom, words per line, CAPS, key-word pop and its colour |
 | Top text | off, first few seconds, or the whole clip (a permanent heading); shows the hook line or the clip title; seconds on screen |
 | Reels boost | cut dead air (off / natural / tight), cold open, end right after the last word, punch-in zooms (off / subtle / strong), progress bar, cover (designed / plain frame / off), embed the cover in the MP4, cover as the first frame, background music (your own MP3/M4A, ducked under speech) and its volume |
-| Framing | auto / follow face / full frame + blur (best when the video has its own subtitles: they stay whole, and captions move below the picture), tracking smooth / normal / fast |
+| Framing | auto / follow face / full frame + blur (best when the video has its own subtitles: they stay whole, and captions move below the picture), tracking smooth / normal / fast, what Auto does when the video has its own subtitles (full frame and skip our captions / full frame with our captions below / don't check) |
 | Output | 1080×1920 or 720×1280; quality High (~10 Mbps), Balanced (~6 Mbps), Small (~3.5 Mbps); loudness |
 
 You can also add your own clip (＋ Add clip), type exact start and end times on any clip, and delete clips.
@@ -84,7 +90,9 @@ You can also add your own clip (＋ Add clip), type exact start and end times on
 English videos stay in English. Change it per project in ⚙ Settings → Captions.
 
 Roman Hinglish uses Gemini (falling back to Groq, or your OpenAI-compatible model) to transliterate word by word,
-keeping English words in English spelling. Without an AI key, a built-in rule-based transliterator is used instead; it's rougher but works offline.
+keeping English words in English spelling (*personality*, *jacket*). Without an AI key, or when the AI is busy,
+a built-in rule-based transliterator is used instead; it's rougher but works offline. Those rough captions are
+marked, and the next export tries the AI again (captions you edited by hand are never replaced).
 English translation needs an AI key.
 
 ## Free-tier notes

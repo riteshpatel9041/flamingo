@@ -1,3 +1,5 @@
+import json
+import numpy as np
 from pathlib import Path
 
 from app import highlights, llm
@@ -404,3 +406,150 @@ def test_fit_framing_keeps_captions_off_the_picture():
     assert fit_caption_pos(35, 115, 1920, 1080) < 26      # 16:9 picture covers about 34-66 % of the height
     assert fit_caption_pos(20, 115, 1920, 1080) == 20     # already below it
     assert fit_caption_pos(70, 100, 1920, 1080) == 70     # above it
+
+
+def test_hinglish_retries_bad_ai_replies_and_redoes_rough_captions(monkeypatch):
+    import json
+    from app import languages_ai, projects
+    words = [{"w": "नहीं", "s": i * 0.5, "e": i * 0.5 + 0.4} for i in range(40)]
+    calls = []
+
+    def ask(system, user, **kw):
+        tokens = json.loads(user)
+        calls.append(len(tokens))
+        if len(tokens) == 40:  # first reply drops a word: retried in halves, not sent to the rules
+            return {"tokens": ["nahi"] * 39}, "groq"
+        return {"tokens": ["nahi"] * len(tokens)}, "groq"
+    monkeypatch.setattr(llm, "available", lambda: ["groq"])
+    monkeypatch.setattr(llm, "ask_json", ask)
+    out, rough = languages_ai.roman_words(words)
+    assert calls == [40, 20, 20] and not rough and {w["w"] for w in out} == {"nahi"}
+
+    # AI down: rough rule spelling is marked, kept while offline, and redone once the AI is back
+    def down(*a, **kw):
+        raise llm.LLMError("rate limited")
+    monkeypatch.setattr(llm, "ask_json", down)
+    project = {"id": "p", "language": "hi", "options": {}}
+    clip = {"start": 0.0, "end": 20.0, "captions": {}}
+    lines = projects.caption_lines(project, clip, "roman", words_all=words)
+    assert projects.is_rough(lines) and lines[0]["words"][0]["w"] == "nahin"
+    monkeypatch.setattr(llm, "available", lambda: [])
+    assert projects.caption_lines(project, clip, "roman", words_all=words) is lines
+    monkeypatch.setattr(llm, "available", lambda: ["groq"])
+    monkeypatch.setattr(llm, "ask_json", ask)
+    again = projects.caption_lines(project, clip, "roman", words_all=words)
+    assert not projects.is_rough(again) and again[0]["words"][0]["w"] == "nahi"
+    edited = [dict(ln, edited=True) for ln in lines]  # someone fixed the words by hand: never overwritten
+    assert not projects.is_rough(edited)
+
+
+def _scene(seed=1):
+    """A busy outdoor-ish frame: smooth blobs plus a fence of vertical bars."""
+    import cv2
+    rng = np.random.default_rng(seed)
+    img = cv2.GaussianBlur(rng.integers(0, 255, (360, 640, 3), dtype=np.uint8), (0, 0), 12)
+    img = cv2.normalize(img, None, 0, 255, cv2.NORM_MINMAX)
+    for x in range(40, 600, 14):
+        cv2.rectangle(img, (x, 120), (x + 5, 350), (30, 30, 30), -1)
+    return img
+
+
+def _subtitle(img, text="MUJHE TOH AISA BHI CHAL"):
+    import cv2
+    out = img.copy()
+    (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, 1.1, 3)
+    org = ((640 - tw) // 2, 320)
+    cv2.putText(out, text, org, cv2.FONT_HERSHEY_DUPLEX, 1.1, (0, 0, 0), 7, cv2.LINE_AA)
+    cv2.putText(out, text, org, cv2.FONT_HERSHEY_DUPLEX, 1.1, (0, 230, 255), 3, cv2.LINE_AA)
+    return out
+
+
+def test_own_subtitles_are_spotted_but_fences_and_logos_are_not():
+    import cv2
+    from app import reframe
+    calm = np.full((360, 640, 3), 120, np.uint8)
+    assert reframe.text_line(_subtitle(calm))
+    assert reframe.text_line(_subtitle(calm, "WOH AISA PHENA"))
+    assert not reframe.text_line(calm)
+    logo = calm.copy()
+    cv2.putText(logo, "EUROPE TRAVEL", (8, 30), cv2.FONT_HERSHEY_DUPLEX, 0.8, (255, 255, 255), 2)
+    assert not reframe.text_line(logo)  # corner logos at the top are not subtitles
+    for seed in range(4):
+        assert not reframe.text_line(_scene(seed))
+    assert reframe.has_own_subtitles([3.0, 3.5, 9.0])
+    assert not reframe.has_own_subtitles([3.0, 3.5, 4.0])  # one sign or title card is not subtitles
+    big = cv2.resize(_subtitle(calm), (1920, 1080), interpolation=cv2.INTER_NEAREST)  # any frame size works
+    assert reframe.text_line(big)
+
+
+def test_plan_uses_full_frame_when_the_video_has_its_own_subtitles(tmp_path):
+    import cv2
+    from app import reframe
+    frames = tmp_path / "f"
+    frames.mkdir()
+    calm = np.full((360, 640, 3), 120, np.uint8)
+    for i in range(16):  # 8 s at 2 fps: subtitles at 1-2 s and 5-6 s
+        img = _subtitle(calm) if i in (2, 3, 10, 11) else calm
+        cv2.imwrite(str(frames / f"{i:03d}.png"), img)
+    src = tmp_path / "subs.mp4"
+    _ffmpeg("-framerate", "2", "-i", str(frames / "%03d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "2", str(src))
+    plan = reframe.plan(str(src), 0, 8, 640, 360, [], "auto", check_subtitles=True)
+    assert plan["layout"] == "fit" and plan["own_subs"]
+    plain = reframe.plan(str(src), 0, 8, 640, 360, [], "auto")
+    assert not plain.get("own_subs")
+
+
+def test_quick_preview_renders_the_final_cut_small_and_leaves_the_export_alone(tmp_path):
+    import pytest
+    from app import projects
+    from app.config import EXPORTS_DIR, FFMPEG
+    from app.media import probe
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+
+    class Ctx:
+        def progress(self, pct, msg=None):
+            pass
+
+        def check_cancel(self):
+            pass
+    src = tmp_path / "talk.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:d=12:r=25", "-f", "lavfi", "-i", "sine=d=12", "-shortest", src)
+    project = projects.create(str(src), {"language": "en", "layout": "center", "cover": "designed",
+                                         "cold_open": False, "keyword_pop": False})
+    pid = project["id"]
+    words = [{"w": w, "s": 1 + i * 0.6, "e": 1.5 + i * 0.6} for i, w in enumerate("save money the smart way today".split())]
+    (projects._dir(pid) / "words.json").write_text(json.dumps(words), encoding="utf-8")
+    project["clips"] = [{"id": "c1", "start": 1.0, "end": 9.0, "title": "Test", "hook": "Hook", "text": "",
+                         "selected": True, "captions": {}, "render": None}]
+    projects.save(project)
+    res = projects.render_clip(Ctx(), pid, "c1", preview=True)
+    out = EXPORTS_DIR / pid / "preview_c1.mp4"
+    info = probe(str(out))
+    assert (info["width"], info["height"]) == (540, 960) and info["has_audio"]
+    clip = projects.load(pid)["clips"][0]
+    assert clip["render"] is None and clip["preview"]["url"].endswith("preview_c1.mp4") and res["seconds"] > 0
+    assert clip["plan_cache"]["plan"]["layout"] == "crop"  # the real export reuses the framing
+    assert not (EXPORTS_DIR / pid / "preview_c1.jpg").exists()  # no cover for a preview
+    projects.update_clip(pid, "c1", {"start": 2.0})
+    assert "preview" not in projects.load(pid)["clips"][0]  # new timing: the old preview is stale
+
+
+def test_scale_plan_for_a_smaller_stream():
+    from app.projects import scale_plan
+    plan = {"layout": "crop", "crop_w": 1214, "crop_h": 2160, "pieces": [(0.0, 5.0, 300.0, 900.0)]}
+    small = scale_plan(plan, 640 / 3840)
+    assert (small["crop_w"], small["crop_h"]) == (202, 360) and small["pieces"] == [(0.0, 5.0, 50.0, 150.0)]
+    assert scale_plan({"layout": "fit"}, 0.5) == {"layout": "fit"}
+
+
+def test_ideas_give_three_clean_hooks_and_marked_cover_titles(monkeypatch):
+    from app import cover
+    reply = {"hooks": ["Europe mein thand ka asli sach?", "Europe mein thand ka asli sach?", "Ye galti mat karna 😱",
+                       "Hi", "Jacket ke bina bahar gaye"],
+             "covers": ["Thand *Kitni* Hai?", "Royal Look Secret", "Bahut zyada lamba cover title jo kaam nahi karega"]}
+    monkeypatch.setattr(llm, "ask_json", lambda *a, **k: (reply, "groq"))
+    got = cover.ideas("Royal Look", "Old hook", "text", "hi", "roman")
+    assert got["hooks"] == ["Europe mein thand ka asli sach?", "Ye galti mat karna", "Jacket ke bina bahar gaye"]
+    assert got["covers"] == ["Thand *Kitni* Hai?", "Royal Look *Secret*"]  # 9-word one dropped, emphasis added
+    assert cover._mark("Paise Bachao Abhi", "abhi") == "Paise Bachao *Abhi*"

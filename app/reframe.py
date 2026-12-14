@@ -30,13 +30,61 @@ def _detector(w: int, h: int):
     return cv2.FaceDetectorYN.create(str(YUNET_MODEL), "", (w, h), 0.6, 0.3, 50)
 
 
+def text_line(frame) -> bool:
+    """True when the lower half of a frame shows a line of burned-in text (a creator's own subtitles).
+
+    Looks for a short band of rows full of sharp edge crossings with calm rows next to it: a line of
+    letters. Fences, paving and foliage make tall or evenly busy bands and are ignored. Logos in a corner
+    are outside the scanned middle 80% of the width or too short to count."""
+    import cv2
+    h0, w0 = frame.shape[:2]
+    w = 640
+    h = max(2, int(round(h0 * w / w0)))
+    small = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA) if (w0, h0) != (w, h) else frame
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    edges = (cv2.morphologyEx(grey, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 90).astype(np.int8)
+    x0, x1 = int(w * 0.1), int(w * 0.9)
+    span = x1 - x0
+    rows = np.convolve((np.diff(edges[:, x0:x1], axis=1) != 0).sum(axis=1).astype(float), np.ones(3) / 3, "same")
+    hot = rows >= 0.09 * span
+    y = int(h * 0.45)
+    while y < h:
+        if not hot[y]:
+            y += 1
+            continue
+        y2 = y
+        while y2 < h and hot[y2]:
+            y2 += 1
+        bh = y2 - y
+        if 0.04 * h <= bh <= 0.15 * h:
+            inside = rows[y:y2].mean()
+            above = rows[max(0, y - bh):y].mean() if y > 0 else 0.0
+            below = rows[y2:y2 + bh].mean() if y2 < h else 0.0
+            if inside >= 0.12 * span and min(above, below) * 2.5 <= inside:
+                return True
+        y = y2
+    return False
+
+
+def has_own_subtitles(text_times: list[float], min_moments: int = 2, gap: float = 1.5) -> bool:
+    """Text seen at two or more separate moments (a single sign or title card is not subtitles)."""
+    moments, last = 0, None
+    for t in sorted(text_times):
+        if last is None or t - last > gap:
+            moments += 1
+        last = t
+    return moments >= min_moments
+
+
 def _detect_centers(src: str, start: float, dur: float, src_w: int, src_h: int,
-                    headers: dict | None = None) -> list[tuple[float, float | None]]:
-    """[(t, face_center_x_in_source_pixels | None)]"""
+                    headers: dict | None = None, text_times: list[float] | None = None) -> list[tuple[float, float | None]]:
+    """[(t, face_center_x_in_source_pixels | None)]. Times with burned-in text go into `text_times` if given."""
     out: list[tuple[float, float | None]] = []
     det = None
     for t, frame in sample_frames(src, start, dur, fps=SAMPLE_FPS, height=360, src_w=src_w, src_h=src_h, headers=headers):
         h, w = frame.shape[:2]
+        if text_times is not None and text_line(frame):
+            text_times.append(t)
         if det is None:
             det = _detector(w, h)
             if det is None:
@@ -53,11 +101,13 @@ def _detect_centers(src: str, start: float, dur: float, src_w: int, src_h: int,
 
 
 def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts: list[float],
-         mode: str = "auto", headers: dict | None = None, tracking: str = "normal") -> dict:
+         mode: str = "auto", headers: dict | None = None, tracking: str = "normal",
+         check_subtitles: bool = False) -> dict:
     """Return a framing plan for the renderer.
 
     {"layout": "crop"|"fit"|"vertical", "crop_w", "crop_h", "pieces": [(t0, t1, x0, x1), ...], "face_ratio"}
-    Times in `pieces` are relative to the clip start.
+    Times in `pieces` are relative to the clip start. With `check_subtitles` (auto mode), a video that shows
+    its own burned-in subtitles gets the full frame (fit) so they are not cut off, and "own_subs": True.
     """
     dur = max(0.1, end - start)
     if src_w <= 0 or src_h <= 0:
@@ -76,9 +126,13 @@ def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts:
         return {"layout": "crop", "crop_w": crop_w, "crop_h": crop_h, "pieces": [(0.0, dur, center, center)],
                 "face_ratio": 0.0}
 
-    samples = _detect_centers(src, start, dur, src_w, src_h, headers)
+    text_times: list[float] | None = [] if check_subtitles and mode == "auto" else None
+    samples = _detect_centers(src, start, dur, src_w, src_h, headers, text_times)
     found = [s for s in samples if s[1] is not None]
     ratio = len(found) / len(samples) if samples else 0.0
+    if text_times and has_own_subtitles(text_times):
+        log.info("Burned-in subtitles seen at %s; using the full frame", [round(t, 1) for t in text_times[:8]])
+        return {"layout": "fit", "face_ratio": round(ratio, 2), "own_subs": True}
     if mode == "auto" and ratio < 0.25:
         # screen recordings, b-roll, landscapes: show the whole frame over a blurred fill
         return {"layout": "fit", "face_ratio": round(ratio, 2)}
