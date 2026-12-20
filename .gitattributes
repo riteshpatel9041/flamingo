@@ -1,0 +1,4 @@
+# Same files for everyone, whatever their Git settings; batch files need Windows line endings
+# (this also applies to GitHub's "Download ZIP").
+* text=auto
+*.bat text eol=crlf

@@ -7,5 +7,7 @@ __pycache__/
 assets/fonts/
 assets/models/
 # personal / machine-specific
-.claude/settings.local.json
+.claude/
+.env
+*.log
 *.part.mp4

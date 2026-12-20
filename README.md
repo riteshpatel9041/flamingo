@@ -14,9 +14,10 @@ usually uses **300-800 MB of RAM**.
 
 1. Install **Python 3.12** (`winget install Python.Python.3.12`) and **FFmpeg** (`winget install Gyan.FFmpeg`).
    For YouTube links you also need **Node.js** (`winget install OpenJS.NodeJS.LTS`), which yt-dlp uses to pass YouTube's checks.
-2. Double-click **`setup.bat`** (first run only).
-3. Double-click **`run.bat`**, and your browser opens at <http://127.0.0.1:8000>.
-4. *(Recommended)* Open **⚙ Settings** and paste two free keys:
+2. Get Flamingo: on its GitHub page choose **Code → Download ZIP** and unzip it (or `git clone` it).
+3. Double-click **`setup.bat`** (first run only).
+4. Double-click **`run.bat`**, and your browser opens at <http://127.0.0.1:8000>.
+5. *(Recommended)* Open **⚙ Settings** and paste two free keys:
    * **Groq**: <https://console.groq.com/keys> (fast cloud Whisper, almost no load on your PC; the same key
      also gives a free backup AI, `gpt-oss-120b`, used when Gemini is busy or out of quota)
    * **Gemini**: <https://aistudio.google.com/apikey> (smarter clip picks, Hinglish captions, translation)
@@ -135,6 +136,7 @@ storage/           projects, cache, exports, models, settings (created at runtim
 ## Tests
 
 ```powershell
+venv\Scripts\python -m pip install -r requirements-dev.txt   # once
 venv\Scripts\python -m pytest -q                         # fast unit tests
 $env:FLAMINGO_E2E="1"; venv\Scripts\python -m pytest -q -s tests\test_e2e.py   # full pipeline (Windows TTS + local Whisper)
 ```
@@ -150,4 +152,13 @@ $env:FLAMINGO_E2E="1"; venv\Scripts\python -m pytest -q -s tests\test_e2e.py   #
 * **Local Whisper is slow**: add a free Groq key, or choose a smaller local model (`small`) in Settings.
 * **Hindi text shows as boxes**: run `setup.bat` again to fetch the Noto Sans Devanagari font.
 
-Credits: OpenCV Zoo YuNet (MIT), Noto Sans Devanagari (OFL), faster-whisper (MIT), yt-dlp (Unlicense), FFmpeg.
+## Author and licence
+
+Created and owned by **Ritesh Patel** ([@riteshpatel9041](https://github.com/riteshpatel9041)).
+
+Released under the [MIT License](LICENSE): you may use, change and share Flamingo as long as the copyright notice
+stays with it. See [CONTRIBUTING.md](CONTRIBUTING.md) to report bugs or help, and [SECURITY.md](SECURITY.md) for how
+keys and data are handled.
+
+Third-party tools it uses, each under its own licence: OpenCV Zoo YuNet (MIT), Noto Sans Devanagari (OFL),
+faster-whisper (MIT), yt-dlp (Unlicense), FFmpeg.
