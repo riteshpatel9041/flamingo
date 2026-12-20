@@ -12,6 +12,8 @@ usually uses **300-800 MB of RAM**.
 
 ## Quick start (Windows)
 
+**New to this?** Follow the [step-by-step guide](GUIDE.md): installing, adding keys, making your first clip, updating and fixes.
+
 1. Install **Python 3.12** (`winget install Python.Python.3.12`) and **FFmpeg** (`winget install Gyan.FFmpeg`).
    For YouTube links you also need **Node.js** (`winget install OpenJS.NodeJS.LTS`), which yt-dlp uses to pass YouTube's checks.
 2. Get Flamingo: on its GitHub page choose **Code → Download ZIP** and unzip it (or `git clone` it).
