@@ -15,7 +15,8 @@ from app import highlights, languages_ai, options as optmod, reels, reframe, you
 from app.captions import build_ass, lines_for_editing, lines_from_edits
 from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS
 from app.jobs import JobContext
-from app.language import build_sentences, group_caption_lines, has_devanagari, transliterate_devanagari
+from app.language import (build_sentences, group_caption_lines, has_hindi_script, has_urdu,
+                          transliterate_devanagari)
 from app.media import MediaError, detect_scenes, find_silences, probe
 from app.render import SIZES, render, save_cover
 from app import cover as covers
@@ -210,7 +211,7 @@ def analyse(ctx: JobContext, pid: str) -> dict:
         words = result["words"]
         lang = opts["language"] if opts["language"] != "auto" else result["language"]
         if lang not in ("en", "hi", "hinglish"):
-            lang = "hi" if has_devanagari(" ".join(w["w"] for w in words[:200])) else "en"
+            lang = "hi" if has_hindi_script(" ".join(w["w"] for w in words[:200])) else "en"
         (_dir(pid) / "words.json").write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
         sentences = build_sentences(words)
         ctx.check_cancel()
@@ -275,7 +276,7 @@ def _local_audio(pid: str, url: str, ctx) -> str | None:
 def romanise_titles(clips: list[dict]) -> None:
     """Write clip titles and hooks in Roman Hinglish (one AI call for all of them)."""
     texts = [c.get(k) or "" for c in clips for k in ("title", "hook")]
-    if any(has_devanagari(t) for t in texts):
+    if any(has_hindi_script(t) for t in texts):
         conv = languages_ai.roman_texts(texts)
         for i, c in enumerate(clips):
             c["title"], c["hook"] = conv[2 * i][:150], conv[2 * i + 1][:150]
@@ -293,7 +294,7 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
     """Caption lines [{s, e, text}] (clip-relative) for a script; generated once and cached on the clip."""
     script = resolve_script(project, script)
     cached = (clip.get("captions") or {}).get(script)
-    if cached and not (is_rough(cached) and languages_ai.llm.available()):
+    if cached and not (is_rough(cached) and (in_urdu(cached) or languages_ai.llm.available())):
         return cached
     words_all = words_all if words_all is not None else load_words(project["id"])
     a, b = clip["start"], clip["end"]
@@ -303,6 +304,8 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
     rough = False
     if script == "roman":
         words, rough = languages_ai.roman_words(words)
+    elif script != "english":  # Hindi captions: never mix in the Urdu letters Whisper sometimes writes
+        words, rough = languages_ai.devanagari_words(words)
     if script == "english":
         groups = group_caption_lines(words, max_words=5, max_chars=34)
         texts = languages_ai.translate_lines(groups)
@@ -319,8 +322,13 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
 
 
 def is_rough(lines: list[dict]) -> bool:
-    """Captions spelled by the offline rules (not the AI) that nobody has edited yet."""
-    return any(ln.get("rough") for ln in lines) and not any(ln.get("edited") for ln in lines)
+    """Captions worth making again: spelled by the offline rules (not the AI) or left in Urdu letters,
+    and not edited by anyone yet."""
+    return (any(ln.get("rough") for ln in lines) or in_urdu(lines)) and not any(ln.get("edited") for ln in lines)
+
+
+def in_urdu(lines: list[dict]) -> bool:
+    return any(has_urdu(ln.get("text", "")) for ln in lines)
 
 
 def set_caption_lines(pid: str, clip_id: str, script: str, lines: list[dict]) -> list[dict]:
@@ -382,7 +390,7 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             hook = clip.get("title") or ""
         else:
             hook = clip.get("hook") or clip.get("title") or ""
-    if script == "roman" and has_devanagari(hook):  # top text follows the caption script
+    if script == "roman" and has_hindi_script(hook):  # top text follows the caption script
         hook = languages_ai.roman_texts([hook])[0]
     ass = work / f"{clip_id}.ass"
 
@@ -596,7 +604,7 @@ def clip_ideas(pid: str, clip_id: str) -> dict:
         raise ProjectError(f"The AI couldn't write ideas right now: {exc}") from exc
     if script == "roman":
         for key in ("hooks", "covers"):
-            if any(has_devanagari(t) for t in got[key]):
+            if any(has_hindi_script(t) for t in got[key]):
                 got[key] = languages_ai.roman_texts(got[key])
     if not got["hooks"] and not got["covers"]:
         raise ProjectError("The AI reply had no usable ideas. Try again.")
@@ -646,7 +654,7 @@ def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src
         got = covers.cover_title(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""),
                                  project.get("language") or "", script)
         words = got["text"]
-        if script == "roman" and has_devanagari(words):
+        if script == "roman" and has_hindi_script(words):
             words = languages_ai.roman_texts([words])[0]
         emph = got.get("emphasis", "")
         if emph and any(covers._bare(x) == covers._bare(emph) for x in words.split()):

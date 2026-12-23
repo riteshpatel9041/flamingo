@@ -8,11 +8,22 @@ import re
 import unicodedata
 
 DEVANAGARI_RE = re.compile(r"[ऀ-ॿ]")
-SENTENCE_END = (".", "?", "!", "।", "॥", "…")
+URDU_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]")
+SENTENCE_END = (".", "?", "!", "।", "॥", "…", "۔", "؟")
 
 
 def has_devanagari(text: str) -> bool:
     return bool(DEVANAGARI_RE.search(text or ""))
+
+
+def has_urdu(text: str) -> bool:
+    """Whisper sometimes writes spoken Hindi in Urdu letters, even partway through a video."""
+    return bool(URDU_RE.search(text or ""))
+
+
+def has_hindi_script(text: str) -> bool:
+    """Hindi speech written in Devanagari or Urdu letters (anything that needs converting to Hinglish)."""
+    return has_devanagari(text) or has_urdu(text)
 
 
 def devanagari_ratio(words: list[dict]) -> float:
@@ -201,8 +212,72 @@ def _translit_word(word: str) -> str:
     return text
 
 
+# Urdu letters -> Devanagari. Urdu leaves out most short vowels, so common words are listed whole.
+_URDU_WORDS = {
+    "ہے": "है", "ہیں": "हैं", "ہو": "हो", "ہوں": "हूँ", "میں": "में", "کے": "के", "سے": "से", "نے": "ने", "کو": "को",
+    "تو": "तो", "اور": "और", "یہ": "ये", "وہ": "वो", "کہ": "कि", "نہ": "ना", "نہیں": "नहीं", "کیا": "क्या", "کیوں": "क्यों",
+    "کون": "कौन", "کیسے": "कैसे", "کیسی": "कैसी", "کیسا": "कैसा", "میرا": "मेरा", "میرے": "मेरे", "میری": "मेरी",
+    "تیرا": "तेरा", "تیرے": "तेरे", "تیری": "तेरी", "ایک": "एक", "اس": "उस", "ان": "उन", "ہم": "हम", "تم": "तुम", "بہت": "बहुत",
+    "کچھ": "कुछ", "پھر": "फिर", "دو": "दो", "بھی": "भी", "ہی": "ही", "جو": "जो", "لئے": "लिए", "لیے": "लिए", "گیا": "गया", "ہوا": "हुआ",
+}
+_URDU_FOLD = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ه": "ہ", "ة": "ہ", "ۃ": "ہ", "أ": "ا", "إ": "ا", "۔": "।",
+                            "؟": "?", "،": ",", "؛": ";", "ـ": ""})
+_URDU_CONS = {
+    "ب": "ब", "پ": "प", "ت": "त", "ٹ": "ट", "ث": "स", "ج": "ज", "چ": "च", "ح": "ह", "خ": "ख़", "د": "द", "ڈ": "ड",
+    "ذ": "ज़", "ر": "र", "ڑ": "ड़", "ز": "ज़", "ژ": "ज़", "س": "स", "ش": "श", "ص": "स", "ض": "ज़", "ط": "त", "ظ": "ज़",
+    "غ": "ग़", "ف": "फ़", "ق": "क़", "ک": "क", "گ": "ग", "ل": "ल", "م": "म", "ن": "न", "ہ": "ह",
+}
+_ASPIRATED = {"ब": "भ", "प": "फ", "त": "थ", "ट": "ठ", "ज": "झ", "च": "छ", "द": "ध", "ड": "ढ", "ड़": "ढ़", "क": "ख", "ग": "घ"}
+# letter: (at the start of a word or after a vowel, after a consonant)
+_URDU_VOWELS = {"ا": ("अ", "ा"), "آ": ("आ", "ा"), "ی": ("ई", "ी"), "ے": ("ए", "े"), "و": ("ओ", "ो"), "ؤ": ("ओ", "ो")}
+
+
+def _urdu_word(word: str) -> str:
+    if word in _URDU_WORDS:
+        return _URDU_WORDS[word]
+    out: list[str] = []
+    after_consonant = False
+    for i, ch in enumerate(word):
+        nxt = word[i + 1] if i + 1 < len(word) else ""
+        if ch == "ھ":  # makes the letter before it breathy: ب + ھ = भ
+            if out:
+                out[-1] = _ASPIRATED.get(out[-1], out[-1])
+        elif ch in _URDU_CONS:
+            out.append(_URDU_CONS[ch])
+            after_consonant = True
+        elif ch in "یو" and nxt and (nxt in "اآےی" or i == 0):  # y / v before another vowel
+            out.append("य" if ch == "ی" else "व")
+            after_consonant = True
+        elif ch in _URDU_VOWELS:
+            out.append(_URDU_VOWELS[ch][after_consonant])
+            after_consonant = False
+        elif ch == "ں":
+            out.append("ं")
+        elif ch == "ع":
+            if not out:
+                out.append("अ")
+        elif ch in _URDU_DIGITS:
+            out.append(_URDU_DIGITS[ch])
+        elif ch == "ئ":  # starts a new vowel: گئی = गई
+            after_consonant = False
+        # the optional vowel marks add nothing here
+    return "".join(out)
+
+
+_URDU_DIGITS = {chr(base + i): str(i) for base in (0x0660, 0x06F0) for i in range(10)}
+
+
+def urdu_to_devanagari(text: str) -> str:
+    """Rule-based Urdu letters -> Devanagari (approximate). Text without Urdu letters passes through."""
+    if not has_urdu(text):
+        return text
+    text = unicodedata.normalize("NFKC", text).translate(_URDU_FOLD)
+    return re.sub(r"[\u0600-\u06ff\u0750-\u077f]+", lambda m: _urdu_word(m.group()), text)
+
+
 def transliterate_devanagari(text: str) -> str:
-    """Rule-based Devanagari -> Roman Hinglish (approximate). Non-Devanagari text passes through."""
+    """Rule-based Devanagari (or Urdu script) -> Roman Hinglish, approximate. Other text passes through."""
+    text = urdu_to_devanagari(text)
     if not has_devanagari(text):
         return text
     parts = re.split(r"([ऀ-ॿ]+)", text)

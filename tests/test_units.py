@@ -587,3 +587,50 @@ def test_text_width_is_estimated_when_the_font_is_missing():
     from app import textfit
     assert textfit.width("hello", "No Such Font", 100) == 5 * 100 * textfit.FALLBACK
     assert textfit.fit_scale(500, 1000) == 1.0 and textfit.fit_scale(2000, 1000) == 0.5
+
+
+def test_urdu_letters_become_hinglish_or_hindi(monkeypatch):
+    from app import languages_ai, projects
+    from app.language import has_urdu, transliterate_devanagari, urdu_to_devanagari
+    assert urdu_to_devanagari("بھائی") == "भाई" and urdu_to_devanagari("ہے۔") == "है।"
+    assert urdu_to_devanagari("hello भाई") == "hello भाई"
+    assert transliterate_devanagari("کیا?") == "kya?"
+    assert urdu_to_devanagari("گئی") == "गई"
+    said = [_w("بھائی", 0, 0.4), _w("आप", 0.5, 0.8), _w("gym", 0.9, 1.2), _w("کہاں؟", 1.3, 1.6)]
+
+    monkeypatch.setattr(languages_ai.llm, "available", lambda: [])  # no AI: the rules, marked as rough
+    out, rough = languages_ai.roman_words(said)
+    assert rough and all(w["w"].isascii() for w in out) and out[2]["w"] == "gym"
+    out, rough = languages_ai.devanagari_words(said)
+    assert rough and not any(has_urdu(w["w"]) for w in out) and [w["w"] for w in out[1:3]] == ["आप", "gym"]
+
+    # captions saved in Urdu letters are made again, even without AI, unless someone edited them
+    project = {"id": "x", "options": {"script": "roman"}, "language": "hi"}
+    old = [{"s": 0, "e": 1.6, "text": "بھائی کہاں"}]
+    clip = {"start": 0, "end": 2, "captions": {"roman": old}}
+    assert not projects.in_urdu(projects.caption_lines(project, clip, "roman", said))
+    edited = [dict(old[0], edited=True)]
+    clip["captions"] = {"roman": edited}
+    assert projects.caption_lines(project, clip, "roman", said) is edited
+
+    monkeypatch.setattr(languages_ai.llm, "available", lambda: ["gemini"])
+    monkeypatch.setattr(languages_ai.llm, "ask_json",
+                        lambda *a, **k: ({"tokens": ["bhai", "aap", "gym", "kahan?"]}, "gemini"))
+    out, rough = languages_ai.roman_words(said)
+    assert not rough and [w["w"] for w in out] == ["bhai", "aap", "gym", "kahan?"]
+
+
+def test_an_ai_that_hangs_is_skipped_for_a_while(monkeypatch):
+    import httpx
+    from app import llm
+    asked = []
+
+    def hang(*a):
+        asked.append("gemini")
+        raise httpx.ReadTimeout("no answer")
+    monkeypatch.setattr(llm, "_resting", {})
+    monkeypatch.setattr(llm, "available", lambda: ["gemini", "groq"])
+    monkeypatch.setattr(llm, "_CALL", {"gemini": hang, "groq": lambda *a: '{"ok": true}'})
+    assert llm.ask_json("s", "u") == ({"ok": True}, "groq")
+    assert llm.ask_json("s", "u") == ({"ok": True}, "groq")
+    assert asked == ["gemini"]  # only the first request waited for it

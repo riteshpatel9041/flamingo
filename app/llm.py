@@ -36,6 +36,8 @@ class QuotaError(LLMError):
         self.wait = wait
 
 
+HANG_REST = 300  # seconds to skip a provider that didn't answer in time
+
 _resting: dict[str, float] = {}  # provider -> time it may be asked again
 
 
@@ -70,7 +72,7 @@ def ask_json(system: str, user: str, *, max_tokens: int = 8192, temperature: flo
     errors = []
     for provider in available():
         if _resting.get(provider, 0) > time.time():
-            errors.append(f"{provider}: resting after a quota error")
+            errors.append(f"{provider}: resting after a quota error or no answer")
             continue
         if len(system) + len(user) > PROMPT_LIMIT[provider]:
             errors.append(f"{provider}: prompt too large for this provider")
@@ -82,6 +84,10 @@ def ask_json(system: str, user: str, *, max_tokens: int = 8192, temperature: flo
             _resting[provider] = time.time() + exc.wait
             log.warning("%s: %s", provider, exc)
             errors.append(f"{provider}: {exc}")
+        except httpx.TimeoutException:  # don't wait for it again on every caption batch
+            _resting[provider] = time.time() + HANG_REST
+            log.warning("%s did not answer in time; skipping it for %d s", provider, HANG_REST)
+            errors.append(f"{provider}: no answer in time")
         except (LLMError, httpx.HTTPError, ValueError) as exc:
             log.warning("%s failed: %s", provider, exc)
             errors.append(f"{provider}: {exc}")
@@ -122,7 +128,7 @@ def _gemini(s: dict, system: str, user: str, max_tokens: int, temperature: float
     }
     data = _post_with_retry(GEMINI_URL.format(model=s["gemini_model"]),
                             headers={"x-goog-api-key": s["gemini_api_key"]}, payload=payload,
-                            timeout=90)  # a busy Gemini can hang; let the backup answer instead
+                            timeout=90 if len(user) > 8000 else 40)  # a busy Gemini can hang; let the backup answer instead
     try:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
