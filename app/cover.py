@@ -13,7 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from app import llm
+from app import llm, textfit
 from app.config import FFMPEG
 from app.language import has_devanagari
 from app.media import input_args, sample_frames
@@ -196,23 +196,34 @@ def _wrap(words: list[str], limit: int) -> list[list[str]]:
     return lines
 
 
+_JOINED = re.compile(r"(?<=[a-z])(?=[A-Z])")
+
+
+def _split_joined(text: str) -> str:
+    """The AI sometimes glues a title together ("RainyHomeSecret"): give long ones their spaces back."""
+    return " ".join(_JOINED.sub(" ", w) if len(w.strip("*")) >= 10 else w for w in text.split())
+
+
 def title_ass(text: str, emphasis: str, colour: str, out: Path) -> Path:
     """The cover title as an ASS overlay (1080x1920 layout, inside the 3:4 grid-safe area)."""
-    text, emphasis = _emphasis(clean_text(text), emphasis)
+    text, emphasis = _emphasis(_split_joined(clean_text(text)), emphasis)
+    coloured = {_bare(w) for w in emphasis.split()} - {""}
     deva = has_devanagari(text)
     words = text.split() if deva else text.upper().split()
     size = 150 if len(text) <= 14 else 128 if len(text) <= 24 else 108
     lines = _wrap(words, 11 if size >= 150 else 14)
+    font = "Noto Sans Devanagari" if deva else "Arial Black"
+    widest = max((textfit.width(" ".join(ln), font, size) for ln in lines), default=0) * 1.1  # coloured words are 110%
+    size = int(size * textfit.fit_scale(widest, textfit.FRAME_W - 2 * (60 + 12)))  # margins and outline
     hi = ass_colour(colour)
 
     def fmt(w: str) -> str:
         w = w.replace("{", "(").replace("}", ")")
-        if emphasis and _bare(w) == _bare(emphasis):
+        if _bare(w) in coloured:
             return f"{{\\c{hi}&\\fscx110\\fscy110}}{w}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
         return w
 
     body = "\\N".join(" ".join(fmt(w) for w in line) for line in lines)
-    font = "Noto Sans Devanagari" if deva else "Arial Black"
     out.write_text(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"
         "ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"

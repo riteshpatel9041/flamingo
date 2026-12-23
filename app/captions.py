@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app import textfit
 from app.config import FONTS_DIR
 from app.language import group_caption_lines, has_devanagari, join_words
 from app.options import ass_colour
@@ -20,6 +21,12 @@ STYLES = {
 
 LATIN_FONT = "Arial Black"
 DEVANAGARI_FONT = "Noto Sans Devanagari" if any(FONTS_DIR.glob("NotoSansDevanagari*")) else "Nirmala UI"
+
+
+SIDE = 70                 # caption margin left and right, in pixels of the 1080-wide layout
+HOOK_SIDE, HOOK_BOX = 80, 22   # the same for the top text, plus the padding of its dark box
+KEY, POP, KEY_POP = 112, 108, 118   # size (%) of a key word, the spoken word, a spoken key word
+ONE_LINE = 0.75           # shrink a caption this far to keep it on one line; past that, let it wrap
 
 
 def ass_time(t: float) -> str:
@@ -72,6 +79,9 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
     if not show_captions:
         lines, line_texts = [], None
 
+    hook_font, hook_size = (DEVANAGARI_FONT, 80) if has_devanagari(hook) else (LATIN_FONT, 68)
+    longest = max((textfit.width(w, hook_font, hook_size) for w in _clean(hook).split()), default=0)
+    hook_size = int(hook_size * textfit.fit_scale(longest, textfit.FRAME_W - 2 * (HOOK_SIDE + HOOK_BOX)))
     border_style, outline, shadow, back = (3, 18, 0, "&H99000000") if cfg["box"] else (1, 7, 3, "&H80000000")
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n"
@@ -81,13 +91,28 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
         "MarginR, MarginV, Encoding\n"
         f"Style: Cap,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},-1,0,0,0,100,100,0,0,"
-        f"{border_style},{outline},{shadow},2,70,70,{margin_v},1\n"
-        f"Style: Hook,{DEVANAGARI_FONT if has_devanagari(hook) else LATIN_FONT},"
-        f"{80 if has_devanagari(hook) else 68},&H00FFFFFF,&H00FFFFFF,"
-        "&H00000000,&HE6232323,-1,0,0,0,100,100,0,0,3,22,0,8,80,80,230,1\n\n"
+        f"{border_style},{outline},{shadow},2,{SIDE},{SIDE},{margin_v},1\n"
+        f"Style: Hook,{hook_font},{hook_size},&H00FFFFFF,&H00FFFFFF,"
+        f"&H00000000,&HE6232323,-1,0,0,0,100,100,0,0,3,{HOOK_BOX},0,8,{HOOK_SIDE},{HOOK_SIDE},230,1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     events: list[str] = []
+    edge = 2 * max(outline, shadow)
+
+    def shrink(parts: list[tuple[str, int, int]]) -> str:
+        """Override tag that makes a caption smaller when it would run off the frame ("" when it fits).
+        `parts`: (text, usual size %, biggest size % while popped). Sized for the widest moment, so a line never
+        changes size or wraps differently as its words pop."""
+        parts = [(textfit.width(x, font, size), usual, pop) for text, usual, pop in parts for x in text.split()]
+        if not parts:
+            return ""
+        room = textfit.FRAME_W - 2 * SIDE - edge
+        line = sum(w * usual for w, usual, _ in parts) / 100 + textfit.width(" ", font, size) * (len(parts) - 1)
+        line += max(w * (pop - usual) for w, usual, pop in parts) / 100
+        scale = textfit.fit_scale(line, room)
+        if scale < ONE_LINE:  # too much for one line: it wraps, so only the longest word has to fit
+            scale = textfit.fit_scale(max(w * pop for w, _, pop in parts) / 100, room)
+        return f"{{\\fs{int(size * scale)}}}" if scale < 1 else ""
 
     def fmt_word(text: str) -> str:
         text = _clean(text)
@@ -99,7 +124,7 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
         """A word that isn't being spoken right now (key words keep their colour and pop)."""
         txt = fmt_word(w["w"])
         if kw_colour and w.get("k"):
-            return f"{{\\c{kw_colour}&\\fscx112\\fscy112}}{txt}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+            return f"{{\\c{kw_colour}&\\fscx{KEY}\\fscy{KEY}}}{txt}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
         return txt
 
     for li, line in enumerate(lines):
@@ -112,11 +137,14 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
             continue
         if line_texts is not None:
             events.append(f"Dialogue: 0,{ass_time(line_start)},{ass_time(line_end)},Cap,,0,0,0,,"
-                          f"{fmt_word(line_texts[li])}")
+                          f"{shrink([(fmt_word(line_texts[li]), 100, 100)])}{fmt_word(line_texts[li])}")
             continue
+        keyed = [bool(kw_colour and w.get("k")) for w in line]
+        fs = shrink([(fmt_word(w["w"]), KEY if k else 100, (KEY_POP if k else POP) if hi_colour else KEY if k else 100)
+                     for w, k in zip(line, keyed)])
         if not hi_colour:
             events.append(f"Dialogue: 0,{ass_time(line_start)},{ass_time(line_end)},Cap,,0,0,0,,"
-                          f"{' '.join(plain(w) for w in line)}")
+                          f"{fs}{' '.join(plain(w) for w in line)}")
             continue
         for wi, w in enumerate(line):
             a = line_start if wi == 0 else max(line_start, w["s"])
@@ -126,12 +154,12 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
             parts = []
             for k, other in enumerate(line):
                 if k == wi:
-                    pop = 118 if other.get("k") and kw_colour else 108
+                    pop = KEY_POP if other.get("k") and kw_colour else POP
                     parts.append(f"{{\\c{hi_colour}&\\fscx{pop}\\fscy{pop}}}{fmt_word(other['w'])}"
                                  f"{{\\c&H00FFFFFF&\\fscx100\\fscy100}}")
                 else:
                     parts.append(plain(other))
-            events.append(f"Dialogue: 0,{ass_time(a)},{ass_time(b)},Cap,,0,0,0,,{' '.join(parts)}")
+            events.append(f"Dialogue: 0,{ass_time(a)},{ass_time(b)},Cap,,0,0,0,,{fs}{' '.join(parts)}")
 
     if hook.strip():
         stays = hook_seconds >= clip_len  # "whole clip": no fade-out at the end

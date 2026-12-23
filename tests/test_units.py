@@ -1,4 +1,5 @@
 import json
+import re
 import numpy as np
 from pathlib import Path
 
@@ -553,3 +554,36 @@ def test_ideas_give_three_clean_hooks_and_marked_cover_titles(monkeypatch):
     assert got["hooks"] == ["Europe mein thand ka asli sach?", "Ye galti mat karna", "Jacket ke bina bahar gaye"]
     assert got["covers"] == ["Thand *Kitni* Hai?", "Royal Look *Secret*"]  # 9-word one dropped, emphasis added
     assert cover._mark("Paise Bachao Abhi", "abhi") == "Paise Bachao *Abhi*"
+
+
+def test_long_words_shrink_to_stay_inside_the_frame(tmp_path):
+    from app import textfit
+    from app.cover import title_ass
+
+    def drawn_sizes(ass: str) -> list[int]:
+        return [int(s) for s in re.findall(r"\\fs(\d+)\}", ass)]
+    room = textfit.FRAME_W - 2 * 70
+    long, short = "RESPONSIBILITIES", "ok"
+    for pct in (100, 160):
+        ass = build_ass([_w(long, 0, 1, k=True), _w(short, 2, 3)], tmp_path / "a.ass", clip_len=4, size_pct=pct,
+                        lines=[[_w(long, 0, 1, k=True)], [_w(short, 2, 3)]],
+                        keyword_colour="#4dff88").read_text(encoding="utf-8")
+        size = (drawn_sizes(ass) or [80 * pct / 100])[0]
+        assert textfit.width(long, "Arial Black", size) * 1.18 <= room  # fits even while popped
+        assert len(drawn_sizes(ass)) <= 1  # the short caption keeps its full size
+    hook = "Supercalifragilisticexpialidociousness kya hai?"
+    ass = build_ass([], tmp_path / "h.ass", clip_len=4, hook=hook).read_text(encoding="utf-8")
+    size = int(re.search(r"Style: Hook,[^,]+,(\d+)", ass).group(1))
+    assert textfit.width(hook.split()[0], "Arial Black", size) <= textfit.FRAME_W - 2 * 80
+
+    cover = title_ass("RAINYHOMESECRET", "", "#ffe500", tmp_path / "t.ass").read_text(encoding="utf-8")
+    size = int(re.search(r"Style: T,[^,]+,(\d+)", cover).group(1))
+    assert textfit.width("RAINYHOMESECRET", "Arial Black", size) * 1.1 <= textfit.FRAME_W - 2 * 60
+    glued = title_ass("RainyHomeSecret", "RainyHomeSecret", "#ffe500", tmp_path / "g.ass").read_text(encoding="utf-8")
+    assert "RAINY" in glued and "RAINYHOME" not in glued  # words the AI glued together are split again
+
+
+def test_text_width_is_estimated_when_the_font_is_missing():
+    from app import textfit
+    assert textfit.width("hello", "No Such Font", 100) == 5 * 100 * textfit.FALLBACK
+    assert textfit.fit_scale(500, 1000) == 1.0 and textfit.fit_scale(2000, 1000) == 0.5

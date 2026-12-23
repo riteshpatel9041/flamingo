@@ -663,6 +663,10 @@ function drawPhone() {
       font-weight:${o.style === "clean" ? 700 : 900}"><span class="line">${line}</span></div>` : ""}
     ${o.progress_bar ? `<div class="ph-bar" style="background:${esc(o.highlight)}"></div>` : ""}
     <div class="ph-safe" title="Bottom area is often covered by app buttons"></div>`;
+  phone.querySelectorAll(".ph-cap, .ph-hook span").forEach((el) => {  // exports shrink long words to fit; so does this
+    const box = el.closest(".ph-cap, .ph-hook");
+    if (box.scrollWidth > box.clientWidth) el.style.fontSize = `${parseFloat(el.style.fontSize) * box.clientWidth / box.scrollWidth}px`;
+  });
 }
 window.addEventListener("resize", () => drawPhone());
 
