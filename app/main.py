@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import __version__, gpu, llm, options as optmod, projects
+from app import __version__, gpu, languages_ai, llm, options as optmod, projects
 from app.config import (EXPORTS_DIR, SettingsError, FFMPEG, FONTS_DIR, VIDEO_EXTENSIONS, WEB_DIR, YUNET_MODEL, load_settings,
                         public_settings, save_settings)
 from app.jobs import jobs
@@ -274,6 +274,23 @@ async def put_captions(pid: str, cid: str, body: dict):
     return {"lines": lines}
 
 
+@app.post("/api/projects/{pid}/clips/{cid}/captions/check")
+async def check_captions(pid: str, cid: str, body: dict):
+    """AI proofreading: which words in these caption lines look misheard (nothing is changed)."""
+    texts = [str(t)[:200] for t in (body.get("lines") or [])[:400]]
+
+    def work():
+        project = projects.load(pid)
+        about = f"{project.get('title', '')} / {projects._find_clip(project, cid).get('title', '')}"
+        if not llm.available():
+            raise projects.ProjectError("Checking words needs an AI key (Gemini or Groq) in Settings")
+        try:
+            return {"fixes": languages_ai.check_captions(texts, about) if any(texts) else []}
+        except llm.LLMError as exc:
+            raise projects.ProjectError(f"The AI couldn't check the captions right now: {exc}") from exc
+    return await run_in_threadpool(work)
+
+
 @app.post("/api/projects/{pid}/render")
 async def render_clips(pid: str, body: dict):
     project = await run_in_threadpool(projects.load, pid)
@@ -309,6 +326,12 @@ async def redo_cover(pid: str, cid: str, body: dict):
 async def clip_ideas(pid: str, cid: str):
     """3 hook lines and 3 cover titles from the AI, to pick from on the clip card."""
     return await run_in_threadpool(projects.clip_ideas, pid, cid)
+
+
+@app.post("/api/projects/{pid}/clips/{cid}/post")
+async def write_post(pid: str, cid: str):
+    """YouTube title, caption and hashtags for this clip (written again each time it is asked)."""
+    return await run_in_threadpool(projects.write_post, pid, cid)
 
 
 @app.post("/api/projects/{pid}/clips/{cid}/preview")

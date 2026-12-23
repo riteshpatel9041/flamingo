@@ -120,6 +120,38 @@ def translate_lines(lines: list[list[dict]]) -> list[str] | None:
     return result
 
 
+_CHECK_SYSTEM = (
+    "You proofread captions made by speech recognition from casual Hindi, Hinglish or English talk. The recogniser "
+    "writes down what words SOUND like, so mistakes are sound-alikes: 'pro fees' for 'coffees', 'aluminum bad' for "
+    "'Allahabad', 'mobile seekha' for 'mobile se kha'. First read the whole conversation to understand it. Then list every "
+    "word that is not a real word, or that makes no sense where it stands, and what was most likely said (use the "
+    "topic, places and names). Leave alone: correct words, informal spelling, slang, grammar, repeated words and "
+    "names. Keep the captions' script. "
+    'Return {"fixes": [{"line": int, "wrong": str, "right": str}]}: `wrong` is copied exactly from that line; '
+    "`right` is an empty string when you cannot tell. Return an empty list if everything makes sense."
+)
+
+
+def check_captions(texts: list[str], about: str = "") -> list[dict]:
+    """Words in caption lines that look misheard: [{"line", "wrong", "right"}]. Raises LLMError without a working AI."""
+    listing = "\n".join(f"{i}: {t}" for i, t in enumerate(texts))
+    reply, _ = llm.ask_json(_CHECK_SYSTEM, f"Video: {about}\n\nThe conversation:\n{' '.join(texts)}\n\n"
+                            f"The same, by caption line:\n{listing}", max_tokens=3000, temperature=0.1)
+    out, seen = [], set()
+    for fix in (reply.get("fixes") if isinstance(reply, dict) else None) or []:
+        try:
+            line, wrong, right = int(fix["line"]), str(fix["wrong"]).strip(), str(fix.get("right") or "").strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not 0 <= line < len(texts) or not wrong or wrong not in texts[line] or (line, wrong) in seen:
+            continue  # the AI misquoted a line: nothing to point at
+        if right.lower() == wrong.lower() or len(right) > 60:
+            continue
+        seen.add((line, wrong))
+        out.append({"line": line, "wrong": wrong, "right": right})
+    return out
+
+
 def _json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
 

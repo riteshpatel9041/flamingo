@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app import textfit
 from app.config import FONTS_DIR
-from app.language import group_caption_lines, has_devanagari, join_words
+from app.language import clean_text, group_caption_lines, has_devanagari, join_words
 from app.options import ass_colour
 
 STYLES = {
@@ -24,7 +24,11 @@ DEVANAGARI_FONT = "Noto Sans Devanagari" if any(FONTS_DIR.glob("NotoSansDevanaga
 
 
 SIDE = 70                 # caption margin left and right, in pixels of the 1080-wide layout
-HOOK_SIDE, HOOK_BOX = 80, 22   # the same for the top text, plus the padding of its dark box
+HOOK_SIDE = 80            # the same for the top text's card
+HOOK_PAD_X, HOOK_PAD_Y, HOOK_ROUND = 36, 20, 28   # space around the text in its card, corner radius
+HOOK_LINES = 3            # shrink the top text rather than use more lines than this
+HOOK_TOP = 230            # usual place of the top text, in pixels from the top (of 1920)
+HOOK_LOOKS = {"light": ("&H00FFFFFF", "&H00141414"), "dark": ("&H00201C1C", "&H00FFFFFF")}  # card, text (BGR)
 KEY, POP, KEY_POP = 112, 108, 118   # size (%) of a key word, the spoken word, a spoken key word
 ONE_LINE = 0.75           # shrink a caption this far to keep it on one line; past that, let it wrap
 
@@ -50,11 +54,70 @@ def line_limits(style: str = "karaoke", words_per_line: int | str = 0) -> tuple[
     return (3, 18) if upper else (4, 22)
 
 
+def hook_layout(hook: str) -> dict | None:
+    """The top text split into even lines, with its size and the card around it (pixels, 1080x1920 layout)."""
+    words = clean_text(_clean(hook)).split()
+    if not words:
+        return None
+    font, size = (DEVANAGARI_FONT, 78) if has_devanagari(hook) else (LATIN_FONT, 64)
+    room = textfit.FRAME_W - 2 * (HOOK_SIDE + HOOK_PAD_X)
+    size = int(size * textfit.fit_scale(max(textfit.width(w, font, size) for w in words), room))
+
+    def wrap(limit: float) -> list[str]:
+        lines = [words[0]]
+        for w in words[1:]:
+            if textfit.width(f"{lines[-1]} {w}", font, size) <= limit:
+                lines[-1] += f" {w}"
+            else:
+                lines.append(w)
+        return lines
+    while len(wrap(room)) > HOOK_LINES and size > 34:
+        size -= 2
+    lines = wrap(room)
+    for limit in range(int(room), 200, -20):  # the narrowest wrap with as few lines: "even" lines, no lonely word
+        tighter = wrap(limit)
+        if len(tighter) > len(lines) or max(textfit.width(x, font, size) for x in tighter) > room:
+            break
+        lines = tighter
+    return {"lines": lines, "font": font, "size": size,
+            "w": int(max(textfit.width(x, font, size) for x in lines)) + 2 * HOOK_PAD_X,
+            "h": len(lines) * size + 2 * HOOK_PAD_Y}
+
+
+def hook_place(height: int, face_rows: list[float] | None, captions_top: float | None, where: str = "auto") -> int:
+    """Where the top text's card starts (pixels from the top). `face_rows`: how often a face covers each slice of
+    the picture's height. Auto keeps the usual place unless faces are often there and another place is clearer."""
+    low = int(min(1130, captions_top if captions_top is not None else 1130) - height - 36)
+    low = max(HOOK_TOP, low)
+    if where != "auto" or not face_rows:
+        return low if where == "low" else HOOK_TOP
+
+    def covered(y: int) -> float:
+        n = len(face_rows)
+        a, b = int(y / 1920 * n), int((y + height - 1) / 1920 * n) + 1
+        return max(face_rows[a:b] or [0.0])
+    if covered(HOOK_TOP) <= 0.1:
+        return HOOK_TOP
+    # (place, how much we'd rather not use it): higher up is close to the app's own buttons
+    return min(((HOOK_TOP, 0.0), (150, 0.05), (low, 0.1)), key=lambda p: covered(p[0]) + p[1])[0]
+
+
+def _card(w: float, h: float, r: float) -> str:
+    """Rounded rectangle as an ASS drawing."""
+    k = r * 0.45
+    pts = (f"m {r:.0f} 0 l {w - r:.0f} 0 b {w - k:.0f} 0 {w:.0f} {k:.0f} {w:.0f} {r:.0f} "
+           f"l {w:.0f} {h - r:.0f} b {w:.0f} {h - k:.0f} {w - k:.0f} {h:.0f} {w - r:.0f} {h:.0f} "
+           f"l {r:.0f} {h:.0f} b {k:.0f} {h:.0f} 0 {h - k:.0f} 0 {h - r:.0f} "
+           f"l 0 {r:.0f} b 0 {k:.0f} {k:.0f} 0 {r:.0f} 0")
+    return pts
+
+
 def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str = "karaoke",
               hook: str = "", hook_seconds: float = 3.0, line_texts: list[str] | None = None,
               lines: list[list[dict]] | None = None, size_pct: float = 100, pos_pct: float = 29,
               words_per_line: int | str = 0, uppercase: str = "auto", highlight: str | None = None,
-              show_captions: bool = True, keyword_colour: str | None = None) -> Path:
+              show_captions: bool = True, keyword_colour: str | None = None, hook_top: int = HOOK_TOP,
+              hook_look: str = "light") -> Path:
     """`words` have clip-relative times. `line_texts` replaces line text (translations: no word highlight).
 
     The script is laid out for 1080x1920; libass scales it to the real output size."""
@@ -79,9 +142,8 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
     if not show_captions:
         lines, line_texts = [], None
 
-    hook_font, hook_size = (DEVANAGARI_FONT, 80) if has_devanagari(hook) else (LATIN_FONT, 68)
-    longest = max((textfit.width(w, hook_font, hook_size) for w in _clean(hook).split()), default=0)
-    hook_size = int(hook_size * textfit.fit_scale(longest, textfit.FRAME_W - 2 * (HOOK_SIDE + HOOK_BOX)))
+    top = hook_layout(hook)
+    card, ink = HOOK_LOOKS.get(hook_look, HOOK_LOOKS["light"])
     border_style, outline, shadow, back = (3, 18, 0, "&H99000000") if cfg["box"] else (1, 7, 3, "&H80000000")
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n"
@@ -92,8 +154,9 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
         "MarginR, MarginV, Encoding\n"
         f"Style: Cap,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,{back},-1,0,0,0,100,100,0,0,"
         f"{border_style},{outline},{shadow},2,{SIDE},{SIDE},{margin_v},1\n"
-        f"Style: Hook,{hook_font},{hook_size},&H00FFFFFF,&H00FFFFFF,"
-        f"&H00000000,&HE6232323,-1,0,0,0,100,100,0,0,3,{HOOK_BOX},0,8,{HOOK_SIDE},{HOOK_SIDE},230,1\n\n"
+        f"Style: Hook,{top['font'] if top else font},{top['size'] if top else 64},{ink},{ink},{ink},{ink},"
+        "-1,0,0,0,100,100,0,0,1,0,0,8,0,0,0,1\n"
+        f"Style: Card,{font},20,{card},{card},&H00000000,&H78000000,0,0,0,0,100,100,0,0,1,0,3,7,0,0,0,1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     events: list[str] = []
@@ -161,10 +224,16 @@ def build_ass(words: list[dict], out_path: Path, *, clip_len: float, style: str 
                     parts.append(plain(other))
             events.append(f"Dialogue: 0,{ass_time(a)},{ass_time(b)},Cap,,0,0,0,,{fs}{' '.join(parts)}")
 
-    if hook.strip():
+    if top:
         stays = hook_seconds >= clip_len  # "whole clip": no fade-out at the end
-        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(min(hook_seconds, clip_len))},Hook,,0,0,0,,"
-                      f"{{\\fad(150,{0 if stays else 250})}}{_clean(hook.strip())}")
+        fade = f"\\fad(150,{0 if stays else 250})"
+        span = f"{ass_time(0)},{ass_time(min(hook_seconds, clip_len))}"
+        left = (textfit.FRAME_W - top["w"]) // 2
+        events.append(f"Dialogue: 1,{span},Card,,0,0,0,,{{\\pos({left},{hook_top}){fade}\\p1}}"
+                      f"{_card(top['w'], top['h'], HOOK_ROUND)}{{\\p0}}")
+        for i, line in enumerate(top["lines"]):
+            y = hook_top + HOOK_PAD_Y + i * top["size"]
+            events.append(f"Dialogue: 2,{span},Hook,,0,0,0,,{{\\pos({textfit.FRAME_W // 2},{y}){fade}}}{line}")
 
     out_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return out_path

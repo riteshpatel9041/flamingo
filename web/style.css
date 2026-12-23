@@ -156,8 +156,9 @@ input[type=color] { padding: 2px; height: 36px; cursor: pointer; }
 .phone .ph-cap { position: absolute; left: 6%; right: 6%; text-align: center; font-weight: 900; line-height: 1.15; color: #fff;
   font-family: "Arial Black", "Segoe UI", "Nirmala UI", sans-serif; text-shadow: 0 0 3px #000, 0 0 3px #000, 1px 2px 2px rgba(0,0,0,.8); transform: translateY(0); }
 .phone .ph-cap.box span.line { background: rgba(0,0,0,.6); padding: 2px 6px; border-radius: 4px; text-shadow: none; }
-.phone .ph-hook { position: absolute; top: 12%; left: 8%; right: 8%; text-align: center; }
-.phone .ph-hook span { background: rgba(35,35,35,.9); color: #fff; font-weight: 800; padding: 4px 8px; border-radius: 4px; font-family: "Arial Black", "Segoe UI", "Nirmala UI", sans-serif; }
+.phone .ph-hook { position: absolute; left: 7.5%; right: 7.5%; text-align: center; }
+.phone .ph-hook span { display: inline-block; background: #fff; color: #141414; font-weight: 800; padding: 4px 8px; border-radius: 6px; line-height: 1.15; text-wrap: balance; font-family: "Arial Black", "Segoe UI", "Nirmala UI", sans-serif; }
+.phone .ph-hook.dark span { background: #1c1c20; color: #fff; }
 .phone .ph-safe { position: absolute; left: 0; right: 0; bottom: 0; height: 14%; background: repeating-linear-gradient(45deg, rgba(255,255,255,.04) 0 6px, transparent 6px 12px); }
 .previewcol .hint { text-align: center; max-width: 240px; }
 
@@ -183,3 +184,7 @@ input[type=color] { padding: 2px; height: 36px; cursor: pointer; }
   border: 1px solid var(--line); background: transparent; color: inherit; text-align: left; }
 .idea-chip:hover { border-color: #ffe500; }
 .idea-chip.on { border-color: #ffe500; background: rgba(255, 229, 0, 0.12); }
+
+.post { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line, #2b303b); border-radius: 10px; font-size: 13px; display: grid; gap: 6px; }
+.post .cap { white-space: pre-line; }
+.capline .fix { grid-column: 2; justify-self: start; background: transparent; color: var(--warn); border: 1px dashed var(--warn); border-radius: 8px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }

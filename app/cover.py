@@ -15,7 +15,7 @@ from pathlib import Path
 
 from app import llm, textfit
 from app.config import FFMPEG
-from app.language import has_devanagari
+from app.language import clean_text, has_devanagari
 from app.media import input_args, sample_frames
 from app.options import ass_colour
 from app.reframe import _detector
@@ -173,14 +173,6 @@ def _emphasis(text: str, emphasis: str) -> tuple[str, str]:
     if emphasis and any(_bare(w) == _bare(emphasis) for w in words):
         return text, emphasis
     return text, max(words, key=len) if words else ""
-
-
-_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
-
-
-def clean_text(text: str) -> str:
-    """Cover text without emoji (the subtitle renderer draws them as broken outlines)."""
-    return re.sub(r"\s+", " ", _EMOJI.sub("", text)).strip()
 
 
 def _bare(w: str) -> str:

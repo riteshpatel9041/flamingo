@@ -11,8 +11,8 @@ import time
 import uuid
 from pathlib import Path
 
-from app import highlights, languages_ai, options as optmod, reels, reframe, youtube
-from app.captions import build_ass, lines_for_editing, lines_from_edits
+from app import highlights, languages_ai, options as optmod, posts, reels, reframe, youtube
+from app.captions import HOOK_TOP, build_ass, hook_layout, hook_place, lines_for_editing, lines_from_edits
 from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS
 from app.jobs import JobContext
 from app.language import (build_sentences, group_caption_lines, has_hindi_script, has_urdu,
@@ -438,17 +438,16 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             word_lines, line_texts = reels.map_lines(word_lines, timeline, line_texts)
     else:
         words, word_lines, line_texts = [], [], None
-    show = {"captions": opts["captions"]}
+    show = {"captions": opts["captions"], "hook_top": HOOK_TOP}
 
     def make_ass(pos_pct: float) -> None:
         build_ass(words, ass, clip_len=out_len, style=opts["style"],
                   hook=hook, hook_seconds=out_len if opts["top_text"] == "always" else opts["hook_seconds"],
                   line_texts=line_texts, lines=word_lines, size_pct=opts["caption_size"], pos_pct=pos_pct,
                   words_per_line=opts["words_per_line"], uppercase=opts["uppercase"], highlight=opts["highlight"],
-                  show_captions=show["captions"],
+                  show_captions=show["captions"], hook_top=show["hook_top"], hook_look=opts["top_look"],
                   keyword_colour=opts["keyword_colour"] if opts["keyword_pop"] else None)
 
-    make_ass(opts["caption_pos"])
     zoom_start, zoom_toggles = reels.zoom_plan(timeline, reels.map_words(src_words, timeline))
     edit = {"segments": segments, "cold": cold, "zoom": reels.ZOOMS[opts["punch_zoom"]], "zoom_start": zoom_start,
             "zoom_toggles": zoom_toggles, "bar": opts["highlight"] if opts["progress_bar"] else None,
@@ -467,7 +466,7 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         w, h = src["width"], src["height"]
     # Face tracking is the slow part; reuse it when only captions / output settings changed.
     check_subs = opts["layout"] == "auto" and opts["own_subs"] != "off"
-    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h] + ([True] if check_subs else [])
+    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h, "people"] + ([True] if check_subs else [])
     cached = clip.get("plan_cache") or {}
     if cached.get("key") == plan_key:
         plan = cached["plan"]
@@ -481,11 +480,14 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     own_subs = bool(plan.get("own_subs")) and check_subs
     if own_subs and opts["own_subs"] == "fit_off" and show["captions"]:
         show["captions"] = False  # the video already has subtitles: two sets of text look busy
-        make_ass(opts["caption_pos"])
+    pos = opts["caption_pos"]
     if show["captions"] and plan.get("layout") == "fit" and w > h:
-        pos = fit_caption_pos(opts["caption_pos"], opts["caption_size"], w, h)
-        if pos != opts["caption_pos"]:
-            make_ass(pos)  # keep our captions off the picture (it may carry its own subtitles)
+        pos = fit_caption_pos(pos, opts["caption_size"], w, h)  # keep off the picture (it may carry subtitles)
+    top = hook_layout(hook)
+    if top:
+        above = 1920 * (1 - pos / 100) - 2 * opts["caption_size"] if show["captions"] else None  # room for two lines
+        show["hook_top"] = hook_place(top["h"], plan.get("face_rows"), above, opts["top_pos"])
+    make_ass(pos)
 
     out_dir = EXPORTS_DIR / pid
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -516,6 +518,13 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         ctx.progress(99, "Embedding the cover...")
         covers.embed_cover(out, cover)
 
+    if opts["post_text"] and languages_ai.llm.available():
+        ctx.progress(99, "Writing the post text...")
+        try:
+            write_post(pid, clip_id, out.with_suffix(".txt"), again=False)
+        except ProjectError as exc:  # the video is what matters: never fail an export over this
+            log.warning("Post text skipped: %s", exc)
+
     with _lock:
         project = load(pid)
         c = _find_clip(project, clip_id)
@@ -523,7 +532,8 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         old = (c.get("render") or {}).get("file")
         if old and old != out.name:  # renamed clip: don't leave the previous export lying around
             (out_dir / Path(old).name).unlink(missing_ok=True)
-            (out_dir / Path(old).name).with_suffix(".jpg").unlink(missing_ok=True)
+            for ext in (".jpg", ".txt"):
+                (out_dir / Path(old).name).with_suffix(ext).unlink(missing_ok=True)
         c["render"] = {"file": out.name, "url": f"/exports/{pid}/{out.name}", "at": time.time(),
                        "layout": plan.get("layout"), "script": script if show["captions"] else "none",
                        "own_subs": own_subs,
@@ -614,6 +624,37 @@ def clip_ideas(pid: str, clip_id: str) -> dict:
         c["ideas"] = got
         save(fresh)
     return got
+
+
+def write_post(pid: str, clip_id: str, file: Path | None = None, again: bool = True) -> dict:
+    """YouTube title, caption and hashtags for a clip; kept on the clip, and next to its export as a text file.
+    `again`: write a new version even if there is one."""
+    from app import llm
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    post = None if again else clip.get("post")
+    if not post:
+        if not llm.available():
+            raise ProjectError("Post text needs an AI key (Gemini or Groq) in Settings")
+        script = resolve_script(project, project["options"].get("script"))
+        try:
+            post = posts.write_post(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""), project.get("language") or "",
+                                    script, project.get("title", ""))
+        except llm.LLMError as exc:
+            raise ProjectError(f"The AI couldn't write the post right now: {exc}") from exc
+        if script == "roman" and any(has_hindi_script(post[k]) for k in ("youtube_title", "caption")):
+            lines = [post["youtube_title"], *post["caption"].splitlines()]
+            lines = languages_ai.roman_texts(lines)
+            post["youtube_title"], post["caption"] = lines[0], "\n".join(lines[1:])
+        with _lock:
+            fresh = load(pid)
+            _find_clip(fresh, clip_id)["post"] = post
+            save(fresh)
+    if file is None and (clip.get("render") or {}).get("file"):
+        file = (EXPORTS_DIR / pid / Path(clip["render"]["file"]).name).with_suffix(".txt")
+    if file is not None and file.parent.is_dir():
+        file.write_text(posts.as_text(post), encoding="utf-8")
+    return post
 
 
 def _face_source(src: dict, video_src: str, headers: dict | None, w: int, h: int) -> tuple[str, dict | None]:

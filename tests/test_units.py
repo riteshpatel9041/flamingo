@@ -477,7 +477,7 @@ def test_own_subtitles_are_spotted_but_fences_and_logos_are_not():
     assert not reframe.text_line(logo)  # corner logos at the top are not subtitles
     for seed in range(4):
         assert not reframe.text_line(_scene(seed))
-    assert reframe.has_own_subtitles([3.0, 3.5, 9.0])
+    assert reframe.has_own_subtitles([3.0, 3.5, 9.0, 9.4])
     assert not reframe.has_own_subtitles([3.0, 3.5, 4.0])  # one sign or title card is not subtitles
     big = cv2.resize(_subtitle(calm), (1920, 1080), interpolation=cv2.INTER_NEAREST)  # any frame size works
     assert reframe.text_line(big)
@@ -634,3 +634,108 @@ def test_an_ai_that_hangs_is_skipped_for_a_while(monkeypatch):
     assert llm.ask_json("s", "u") == ({"ok": True}, "groq")
     assert llm.ask_json("s", "u") == ({"ok": True}, "groq")
     assert asked == ["gemini"]  # only the first request waited for it
+
+
+def _person(cx, w=50.0, talk=0.0, cy=120.0):
+    return {"cx": cx, "cy": cy, "w": w, "h": w * 1.3, "conf": 0.9, "talk": talk}
+
+
+def test_framing_stays_on_one_person_and_cuts_instead_of_drifting():
+    from app import tracking as T
+    crop = 202.5
+    times = [round(i * T.STEP, 3) for i in range(36)]  # 12 s
+    # two people; "the biggest face" flips every sample, the left one talks first, then the right one
+    samples = [(t, [_person(150, 50 + (i % 2) * 4, 0.3 if t < 6 else 0.01),
+                    _person(480, 52 - (i % 2) * 4, 0.01 if t < 6 else 0.3)]) for i, t in enumerate(times)]
+    pieces = T.follow(samples, [], 12.0, 640, crop, 2.5, 0.06)
+    assert all(abs(x1 - x0) < 1 for _, _, x0, x1 in pieces)  # never slides between them
+    for t, want in ((2.0, 150), (10.0, 480)):
+        x = T.crop_at(pieces, t)
+        assert x < want - 25 and want + 25 < x + crop
+    assert pieces[0][0] == 0.0 and pieces[-1][1] == 12.0
+    assert all(abs(a[1] - b[0]) < 1e-6 for a, b in zip(pieces, pieces[1:]))  # no gaps
+
+
+def test_framing_does_not_slice_a_neighbour_and_follows_a_walk():
+    from app import tracking as T
+    crop = 202.5
+    x = T._place([_person(300)], [_person(400)], crop, 640 - crop)  # centred would cut the neighbour's face in half
+    assert x < 300 - 25 and x + crop > 325
+    assert x + crop <= 400 - 28 or x + crop >= 400 + 28
+    walk = [(round(i * T.STEP, 3), [_person(100 + 12 * i)]) for i in range(36)]
+    pieces = T.follow(walk, [], 12.0, 640, crop, 2.5, 0.06)
+    inside = [T.crop_at(pieces, t) <= f[0]["cx"] <= T.crop_at(pieces, t) + crop for t, f in walk]
+    assert all(inside)
+    assert T.follow([], [], 5.0, 640, crop, 2.5, 0.06) == [(0.0, 5.0, 218.75, 218.75)]  # nobody: the middle
+
+
+def test_new_shots_are_seen_on_the_exact_frame():
+    from app import tracking as T
+    w = T.Watcher(1.0)
+    dark, light = np.zeros((360, 640, 3), np.uint8), np.full((360, 640, 3), 90, np.uint8)
+    looked = [w.add(i / T.FPS, dark if i < 47 else light, lambda f: None) for i in range(90)]
+    assert len(w.cuts) == 1 and 46 / 30 < w.cuts[0] <= 47 / 30
+    assert looked[47]  # faces are looked for again straight after the cut
+    assert T.merge_cuts([1.57, 2.4], w.cuts, 3.0) == [w.cuts[0], 2.385]
+
+
+def test_text_that_flashes_for_an_instant_is_not_subtitles():
+    from app import reframe
+    assert not reframe.has_own_subtitles([14.67, 21.0])
+    assert not reframe.has_own_subtitles([34.33, 71.33, 71.67, 72.0])
+    assert reframe.has_own_subtitles([16.3, 16.6, 17.0, 21.0, 21.3])
+
+
+def test_top_text_card_keeps_off_faces_and_inside_the_frame(tmp_path):
+    from app import textfit
+    from app.captions import HOOK_LINES, HOOK_TOP, hook_layout, hook_place
+    for text in ("Hi", "Sabse khatarnak entrepreneurship responsibilities ka asli sach kya hai aur kyun?", "बड़ा राज़ 😱",
+                 "Supercalifragilisticexpialidociousness kya hai?"):
+        top = hook_layout(text)
+        assert top["w"] <= textfit.FRAME_W - 2 * 80 and len(top["lines"]) <= HOOK_LINES
+        assert " ".join(top["lines"]) == text.replace(" 😱", "")
+    assert hook_layout("  ") is None
+    clear, faces = [0.0] * 20, [0, 0, 0.05, 0.7, 0.9, 1, 1, 0.8, 0.3] + [0.0] * 11
+    high = [0.6, 0.8, 0.9, 0.9, 0.8, 0.5] + [0.0] * 14
+    assert hook_place(104, clear, 1000) == HOOK_TOP and hook_place(104, None, None) == HOOK_TOP
+    assert hook_place(300, high, 1000) == 1000 - 300 - 36  # faces fill the top: go below them
+    assert hook_place(104, faces, 1000) == 150  # just above the faces
+    assert hook_place(104, faces, 1000, "top") == HOOK_TOP and hook_place(104, clear, 1000, "low") > 800
+    ass = build_ass([], tmp_path / "a.ass", clip_len=4, hook="Kya baat hai?", hook_top=700).read_text(encoding="utf-8")
+    assert "\\p1" in ass and ",720)" in ass
+
+
+def test_post_text_is_cleaned_and_saved_next_to_the_export(monkeypatch, tmp_path):
+    import pytest
+    from app import posts, projects
+    from app.llm import LLMError
+    reply = {"youtube_title": ' "Kya  baat hai" ', "caption": "Pehli line #ad\n\nBatao comment mein? #x",
+             "hashtags": ["#Desi Comedy", "desicomedy", "viral!", "हिंदी", ""]}
+    monkeypatch.setattr(posts.llm, "ask_json", lambda *a, **k: (reply, "gemini"))
+    post = posts.write_post("t", "h", "text", "hi", "roman")
+    assert post == {"youtube_title": "Kya  baat hai".replace("  ", " "), "caption": "Pehli line\nBatao comment mein?",
+                    "hashtags": ["#DesiComedy", "#viral", "#हिंदी"]}
+    src = tmp_path / "talk.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "color=s=320x180:d=2", "-f", "lavfi", "-i", "sine=d=2", "-shortest", str(src))
+    project = projects.create(str(src), {})
+    project["clips"] = [{"id": "c1", "start": 0, "end": 2, "title": "T", "hook": "H", "text": "x"}]
+    projects.save(project)
+    monkeypatch.setattr(posts.llm, "available", lambda: ["gemini"])
+    file = tmp_path / "clip.txt"
+    assert projects.write_post(project["id"], "c1", file) == post
+    assert "#DesiComedy" in file.read_text(encoding="utf-8")
+    assert projects.load(project["id"])["clips"][0]["post"] == post
+    reply = {"youtube_title": "", "caption": ""}
+    assert projects.write_post(project["id"], "c1", file, again=False) == post  # kept, not asked again
+    with pytest.raises(LLMError):
+        posts.write_post("t", "h", "text", "hi", "roman")
+
+
+def test_word_check_only_points_at_words_that_are_there(monkeypatch):
+    from app import languages_ai
+    fixes = [{"line": 0, "wrong": "junoonli", "right": "genuinely"}, {"line": 0, "wrong": "nahi hai", "right": "x"},
+             {"line": 9, "wrong": "a", "right": "b"}, {"line": 1, "wrong": "bhai", "right": "Bhai"},
+             {"line": 1, "wrong": "kesi", "right": None}, {"line": "?", "wrong": 1}, {"line": 0, "wrong": "junoonli", "right": "y"}]
+    monkeypatch.setattr(languages_ai.llm, "ask_json", lambda *a, **k: ({"fixes": fixes}, "groq"))
+    assert languages_ai.check_captions(["junoonli ni", "bhai kesi"]) == [
+        {"line": 0, "wrong": "junoonli", "right": "genuinely"}, {"line": 1, "wrong": "kesi", "right": ""}]

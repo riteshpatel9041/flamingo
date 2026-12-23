@@ -65,6 +65,7 @@ function bindUi() {
   $("#btnTest").onclick = testSettings;
   $("#btnCapClose").onclick = () => $("#dlgCaptions").close();
   $("#btnCapSave").onclick = saveCaptions;
+  $("#btnCapCheck").onclick = checkCaptions;
   $("#capScript").onchange = () => loadCaptions();
   $("#btnAddClose").onclick = () => $("#dlgAddClip").close();
   $("#btnAddSave").onclick = addClip;
@@ -404,9 +405,11 @@ function clipCard(c) {
         <span class="spacer"></span>
         <button class="btn small ghost danger" data-act="delete" title="Remove this clip">🗑</button>
         <button class="btn small" data-act="captions">✎ Captions</button>
+        <button class="btn small" data-act="post" title="AI writes a YouTube title, caption and hashtags">📝 Post text</button>
         <button class="btn small" data-act="quick" title="Fast low-res render of the final cut (captions, cuts, zooms) to check before exporting">⚡ Preview</button>
         <button class="btn small primary" data-act="render">${r ? "Re-export" : "Export"}</button>
       </div>
+      ${postBox(c)}
     </div>
     ${pv ? `<div class="rendered quickcut"><video controls preload="metadata" src="${esc(pv.url)}?v=${Math.round(pv.at || 0)}"></video>
       <div class="info"><b>⚡ Quick preview</b><span>540p check of the final cut, not the export file</span>
@@ -442,6 +445,8 @@ function bindClip(c) {
   $(".ctext", el).onclick = (e) => e.currentTarget.classList.toggle("open");
   $('[data-act="render"]', el).onclick = () => renderClips([c.id]);
   $('[data-act="captions"]', el).onclick = () => openCaptions(c);
+  $('[data-act="post"]', el).onclick = (e) => getPost(c, e.currentTarget);
+  $$("[data-copy]", el).forEach((b) => b.onclick = () => copyText(postText(c.post, b.dataset.copy)));
   $('[data-act="quick"]', el).onclick = () => quickPreview(c);
   $('[data-act="ideas"]', el).onclick = (e) => getIdeas(c, e.currentTarget);
   $$("[data-idea]", el).forEach((b) => b.onclick = () => {
@@ -484,6 +489,33 @@ async function getIdeas(c, btn) {
     const el = document.querySelector(`[data-clip="${c.id}"]`);
     el.outerHTML = clipCard(c); bindClip(c);
   } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "💡 Ideas"; }
+}
+
+function postText(post, part) {
+  return part === "title" ? post.youtube_title : `${post.caption}\n\n${post.hashtags.join(" ")}`;
+}
+
+function postBox(c) {
+  if (!c.post) return "";
+  return `<div class="post">
+    <div class="row"><b>YouTube title</b><span class="spacer"></span><button class="btn small ghost" data-copy="title">Copy</button></div>
+    <div>${esc(c.post.youtube_title)}</div>
+    <div class="row"><b>Caption + hashtags</b><span class="spacer"></span><button class="btn small ghost" data-copy="caption">Copy</button></div>
+    <div class="cap">${esc(postText(c.post, "caption"))}</div></div>`;
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch { toast("Couldn't copy. Select the text and press Ctrl+C.", true); }
+}
+
+async function getPost(c, btn) {
+  btn.disabled = true; btn.textContent = "📝 Writing…";
+  try {
+    c.post = await api(`/api/projects/${state.current}/clips/${c.id}/post`, { method: "POST" });
+    const el = document.querySelector(`[data-clip="${c.id}"]`);
+    if (el) { el.outerHTML = clipCard(c); bindClip(c); }
+  } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "📝 Post text"; }
 }
 
 async function quickPreview(c) {
@@ -658,7 +690,7 @@ function drawPhone() {
   const first = state.project.clips?.[0] || {};
   const hook = (o.top_source === "title" ? first.title : first.hook || first.title) || "Your top text";
   phone.innerHTML = `
-    ${o.top_text !== "off" ? `<div class="ph-hook"><span style="font-size:${(DEVANAGARI.test(hook) ? 80 : 68) * scale}px">${esc(hook)}</span></div>` : ""}
+    ${o.top_text !== "off" ? `<div class="ph-hook ${o.top_look === "dark" ? "dark" : ""}" style="top:${o.top_pos === "low" ? 50 : 12}%"><span style="font-size:${(DEVANAGARI.test(hook) ? 78 : 64) * scale}px">${esc(hook)}</span></div>` : ""}
     ${o.captions ? `<div class="ph-cap ${o.style === "boxed" ? "box" : ""}" style="bottom:${o.caption_pos}%;font-size:${size}px;
       font-weight:${o.style === "clean" ? 700 : 900}"><span class="line">${line}</span></div>` : ""}
     ${o.progress_bar ? `<div class="ph-bar" style="background:${esc(o.highlight)}"></div>` : ""}
@@ -689,6 +721,31 @@ async function loadCaptions() {
       <div class="capline"><span class="tm">${fmt(l.s)} – ${fmt(l.e)}</span><input data-i="${i}" value="${esc(l.text)}"></div>`).join("")
       || `<div class="empty">No speech in this clip.</div>`;
   } catch (e) { $("#capLines").innerHTML = `<div class="perr">${esc(e.message)}</div>`; }
+}
+
+async function checkCaptions() {
+  const btn = $("#btnCapCheck"), clip = state.capClip;
+  const inputs = $$("#capLines input");
+  if (!inputs.length) return;
+  btn.disabled = true; btn.textContent = "🔎 Checking…";
+  try {
+    const { fixes } = await api(`/api/projects/${state.current}/clips/${clip.id}/captions/check`,
+      { method: "POST", body: { lines: inputs.map((i) => i.value) } });
+    if (state.capClip !== clip || inputs[0] !== $("#capLines input")) return;  // another clip or script was opened
+    $$("#capLines .fix").forEach((x) => x.remove());
+    for (const f of fixes) {
+      const inp = inputs[f.line];
+      const b = document.createElement("button");
+      b.className = "fix"; b.type = "button";
+      b.textContent = f.right ? `${f.wrong} → ${f.right}` : `${f.wrong}: sounds wrong?`;
+      b.title = f.right ? "Click to use this" : "The AI isn't sure what was said. Listen and type it in.";
+      b.onclick = () => { if (f.right) { inp.value = inp.value.replace(f.wrong, f.right); b.remove(); } inp.focus(); };
+      inp.after(b);
+    }
+    $("#capInfo").textContent = fixes.length ? `${fixes.length} word${fixes.length > 1 ? "s" : ""} to check` : "Nothing looks misheard";
+    $("#capLines .fix")?.scrollIntoView({ block: "center" });
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = "🔎 Check words"; }
 }
 
 async function saveCaptions() {

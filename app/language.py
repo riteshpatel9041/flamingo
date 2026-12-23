@@ -32,6 +32,14 @@ def devanagari_ratio(words: list[dict]) -> float:
     return sum(1 for w in words if has_devanagari(w["w"])) / len(words)
 
 
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
+
+
+def clean_text(text: str) -> str:
+    """On-screen text without emoji (the subtitle renderer draws them as broken outlines)."""
+    return re.sub(r"\s+", " ", _EMOJI.sub("", text)).strip()
+
+
 # --------------------------------------------------------------------------- punctuation
 
 def merge_punctuation(words: list[dict], segments: list[dict]) -> list[dict]:

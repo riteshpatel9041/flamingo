@@ -35,7 +35,7 @@ picked by the built-in scorer.
 | Speech → text | **Groq `whisper-large-v3`** → fallback **faster-whisper `large-v3-turbo`** (CUDA int8 or CPU) | Word-level timestamps; results are cached |
 | Scene cuts | FFmpeg scene filter on a tiny 192 px decode | Runs alongside transcription |
 | Pick moments | **Gemini** → **Groq `gpt-oss-120b`** (same Groq key) → any **OpenAI-compatible** endpoint (OmniRoute, OpenRouter, Ollama…) → built-in heuristic scorer | Hooks, payoffs, pacing, scene changes; Hindi and Hinglish cue words |
-| 9:16 framing | OpenCV **YuNet** face detector at 2 fps / 360p | Holds steady inside a shot, eases with the speaker, cuts with the video. Without faces it uses full frame over a blurred background. |
+| 9:16 framing | OpenCV **YuNet** face detector at 3 fps / 360p, shot cuts found on the exact frame | Follows one person at a time, favouring whoever is talking or moving, keeps the whole face in view and cuts between people instead of sliding. Without faces it uses full frame over a blurred background. |
 | Captions | ASS subtitles burned in by FFmpeg/libass | Karaoke word highlight, hook text, Noto Sans Devanagari for Hindi |
 | Encode | **NVENC** (GPU) → x264 fallback, loudness normalised to −14 LUFS | Every export is checked for picture, sound and full length, and retried if a web stream dropped out |
 
@@ -56,6 +56,8 @@ picked by the built-in scorer.
 ### Checking a clip before exporting
 
 - **⚡ Preview** renders the final cut (cold open, cuts, zooms, captions, top text) at 540×960 in a few seconds, from the small 360p stream for web videos. It never replaces your export, and the real export reuses its face framing.
+- **📝 Post text** writes a YouTube title, a Reels caption and hashtags in the clip's language, with copy buttons. Exports save it as a `.txt` next to the MP4 (switch it off in *Reels boost*). Read it before posting: it is written by AI.
+- **🔎 Check words**, in the captions window, points out words that look misheard. Nothing changes until you click a suggestion and save.
 - **💡 Ideas** asks the AI for 3 hook lines and 3 cover titles in the clip's language. Click one to use it; for an exported clip, press **↻ Update cover** afterwards.
 
 ### Using the cover
@@ -74,7 +76,7 @@ Each project has a **⚙ Settings** tab with a live phone preview. **★ Use as 
 |---|---|
 | Find clips (needs Re-analyse) | spoken language, clip length (presets or any 5–180 s range), max clips (1–30), "Look for" topic |
 | Captions | on/off (also in the sidebar), script, style, active-word colour, text size, height from bottom, words per line, CAPS, key-word pop and its colour |
-| Top text | off, first few seconds, or the whole clip (a permanent heading); shows the hook line or the clip title; seconds on screen |
+| Top text | off, first few seconds, or the whole clip (a permanent heading); shows the hook line or the clip title; where it sits (auto keeps it off faces / top / lower); white or dark card; seconds on screen |
 | Reels boost | cut dead air (off / natural / tight), cold open, end right after the last word, punch-in zooms (off / subtle / strong), progress bar, cover (designed / plain frame / off), embed the cover in the MP4, cover as the first frame, background music (your own MP3/M4A, ducked under speech) and its volume |
 | Framing | auto / follow face / full frame + blur (best when the video has its own subtitles: they stay whole, and captions move below the picture), tracking smooth / normal / fast, what Auto does when the video has its own subtitles (full frame and skip our captions / full frame with our captions below / don't check) |
 | Output | 1080×1920 or 720×1280; quality High (~10 Mbps), Balanced (~6 Mbps), Small (~3.5 Mbps); loudness |
@@ -121,6 +123,8 @@ app/
   highlights.py    AI picker + heuristic scorer
   options.py       every per-project setting (one schema drives the UI and the checks)
   reels.py         Reels boost: pause cuts, cold open, zoom timing, AI key words
+  tracking.py      who the 9:16 frame follows, shot by shot
+  posts.py         post text: YouTube title, caption, hashtags
   cover.py         designed covers: best face frame, AI cover title, embedding
   llm.py           Gemini / Groq / OpenAI-compatible JSON calls
   language.py      sentences, caption lines, Devanagari→Roman fallback

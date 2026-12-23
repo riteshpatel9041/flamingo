@@ -24,6 +24,7 @@ LAYOUTS = {"auto": "Auto (face track / blur)", "face": "Always face track", "cen
 OWN_SUBS = {"fit_off": "Show the full frame, skip our captions", "fit": "Show the full frame, our captions below",
             "off": "Don't check"}
 TOP_TEXT = {"off": "Off", "intro": "First few seconds", "always": "Whole clip (stays on screen)"}
+TOP_POS = {"auto": "Auto (keeps off faces)", "top": "Always at the top", "low": "Lower, above the captions"}
 LENGTH_PRESETS = {"short": (15, 35), "medium": (30, 60), "long": (55, 90), "extended": (90, 180)}
 
 OPTION_SCHEMA: list[dict] = [
@@ -64,6 +65,10 @@ OPTION_SCHEMA: list[dict] = [
      "options": TOP_TEXT, "default": "always"},
     {"key": "top_source", "group": "Top text", "stage": "export", "type": "select", "label": "What it says",
      "options": {"hook": "Hook line", "title": "Clip title"}, "default": "hook"},
+    {"key": "top_pos", "group": "Top text", "stage": "export", "type": "select", "label": "Where it sits",
+     "options": TOP_POS, "default": "auto"},
+    {"key": "top_look", "group": "Top text", "stage": "export", "type": "select", "label": "Look",
+     "options": {"light": "White card", "dark": "Dark card"}, "default": "light"},
     {"key": "hook_seconds", "group": "Top text", "stage": "export", "type": "range",
      "label": "Seconds on screen (first-seconds mode)", "min": 1, "max": 10, "step": 0.5, "unit": "s", "default": 3},
     # ---- Reels boost
@@ -86,6 +91,8 @@ OPTION_SCHEMA: list[dict] = [
      "label": "Embed the cover in the MP4 (gallery / WhatsApp thumbnail)", "default": True},
     {"key": "cover_intro", "group": "Reels boost", "stage": "export", "type": "toggle",
      "label": "Show the designed cover as the first frame (Shorts / Instagram frame picker)", "default": False},
+    {"key": "post_text", "group": "Reels boost", "stage": "export", "type": "toggle",
+     "label": "Write the post for me (YouTube title, caption and hashtags, needs an AI key)", "default": True},
     {"key": "music_file", "group": "Reels boost", "stage": "export", "type": "text", "max_len": 300,
      "label": "Background music (full path to an MP3/M4A you have the rights to)",
      "placeholder": "e.g. D:\\Music\\beat.mp3 (leave empty for none)", "default": ""},

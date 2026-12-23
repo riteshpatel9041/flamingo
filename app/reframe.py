@@ -1,6 +1,6 @@
-"""9:16 framing. Finds faces with OpenCV's tiny YuNet model on small frames (2 fps, 360p),
-then builds a crop path that holds still inside a shot, eases gently when the speaker moves,
-and jumps only on real scene cuts. When no faces are found it uses a blurred-background layout."""
+"""9:16 framing. Finds faces with OpenCV's tiny YuNet model on small frames (360p), then builds a crop path
+that stays on one person at a time (see app/tracking.py), eases gently when they move, and cuts to the next
+person or shot. When no faces are found it uses a blurred-background layout."""
 from __future__ import annotations
 
 import logging
@@ -8,17 +8,17 @@ from functools import lru_cache
 
 import numpy as np
 
+from app import tracking as track
 from app.config import YUNET_MODEL
 from app.media import sample_frames
 
 log = logging.getLogger("flamingo")
 
 TARGET_ASPECT = 9 / 16
-SAMPLE_FPS = 2.0
 KEY_EVERY = 2.5        # seconds between camera keyframes inside one shot
 DEADZONE = 0.06        # ignore face movement smaller than 6% of the frame width
-# tracking feel: (seconds between camera keyframes, dead zone as a fraction of frame width, smoothing)
-TRACKING = {"smooth": (3.5, 0.09, 0.35), "normal": (KEY_EVERY, DEADZONE, 0.5), "fast": (1.5, 0.035, 0.7)}
+# tracking feel: (seconds between camera keyframes, dead zone as a fraction of frame width)
+TRACKING = {"smooth": (3.5, 0.09), "normal": (KEY_EVERY, DEADZONE), "fast": (1.5, 0.035)}
 
 
 @lru_cache(maxsize=4)
@@ -67,37 +67,31 @@ def text_line(frame) -> bool:
 
 
 def has_own_subtitles(text_times: list[float], min_moments: int = 2, gap: float = 1.5) -> bool:
-    """Text seen at two or more separate moments (a single sign or title card is not subtitles)."""
-    moments, last = 0, None
+    """Text that stays readable (seen on two checks in a row) at two or more separate moments. A single sign,
+    title card or T-shirt print that looks like text for an instant is not subtitles."""
+    moments, last, steady = 0, None, False
     for t in sorted(text_times):
         if last is None or t - last > gap:
-            moments += 1
+            steady = False
+        elif not steady and t - last <= 0.6:
+            moments, steady = moments + 1, True
         last = t
     return moments >= min_moments
 
 
-def _detect_centers(src: str, start: float, dur: float, src_w: int, src_h: int,
-                    headers: dict | None = None, text_times: list[float] | None = None) -> list[tuple[float, float | None]]:
-    """[(t, face_center_x_in_source_pixels | None)]. Times with burned-in text go into `text_times` if given."""
-    out: list[tuple[float, float | None]] = []
-    det = None
-    for t, frame in sample_frames(src, start, dur, fps=SAMPLE_FPS, height=360, src_w=src_w, src_h=src_h, headers=headers):
+def _watch(src: str, start: float, dur: float, src_w: int, src_h: int, headers: dict | None = None,
+           text_times: list[float] | None = None) -> track.Watcher | None:
+    """Every face in the clip plus its shot changes. Times with burned-in text go into `text_times` if given."""
+    watcher, det = None, None
+    for t, frame in sample_frames(src, start, dur, fps=track.FPS, height=360, src_w=src_w, src_h=src_h, headers=headers):
         h, w = frame.shape[:2]
-        if text_times is not None and text_line(frame):
-            text_times.append(t)
-        if det is None:
+        if watcher is None:
             det = _detector(w, h)
-            if det is None:
-                return []
-        _, faces = det.detect(frame)
-        if faces is None or len(faces) == 0:
-            out.append((t, None))
-            continue
-        # primary face: biggest and most confident
-        best = max(faces, key=lambda f: f[2] * f[3] * f[14])
-        cx = (best[0] + best[2] / 2) * (src_w / w)
-        out.append((t, float(cx)))
-    return out
+            watcher = track.Watcher(src_w / w)
+        looked = watcher.add(t, frame, lambda f: det.detect(f)[1] if det is not None else None)
+        if looked and text_times is not None and text_line(frame):
+            text_times.append(t)
+    return watcher
 
 
 def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts: list[float],
@@ -105,7 +99,8 @@ def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts:
          check_subtitles: bool = False) -> dict:
     """Return a framing plan for the renderer.
 
-    {"layout": "crop"|"fit"|"vertical", "crop_w", "crop_h", "pieces": [(t0, t1, x0, x1), ...], "face_ratio"}
+    {"layout": "crop"|"fit"|"vertical", "crop_w", "crop_h", "pieces": [(t0, t1, x0, x1), ...], "face_ratio",
+     "face_rows": how often a face covers each twentieth of the picture's height}
     Times in `pieces` are relative to the clip start. With `check_subtitles` (auto mode), a video that shows
     its own burned-in subtitles gets the full frame (fit) so they are not cut off, and "own_subs": True.
     """
@@ -127,9 +122,9 @@ def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts:
                 "face_ratio": 0.0}
 
     text_times: list[float] | None = [] if check_subtitles and mode == "auto" else None
-    samples = _detect_centers(src, start, dur, src_w, src_h, headers, text_times)
-    found = [s for s in samples if s[1] is not None]
-    ratio = len(found) / len(samples) if samples else 0.0
+    seen = _watch(src, start, dur, src_w, src_h, headers, text_times)
+    samples = seen.samples if seen else []
+    ratio = sum(1 for _, faces in samples if faces) / len(samples) if samples else 0.0
     if text_times and has_own_subtitles(text_times):
         log.info("Burned-in subtitles seen at %s; using the full frame", [round(t, 1) for t in text_times[:8]])
         return {"layout": "fit", "face_ratio": round(ratio, 2), "own_subs": True}
@@ -137,37 +132,11 @@ def plan(src: str, start: float, end: float, src_w: int, src_h: int, scene_cuts:
         # screen recordings, b-roll, landscapes: show the whole frame over a blurred fill
         return {"layout": "fit", "face_ratio": round(ratio, 2)}
 
-    key_every, deadzone, alpha = TRACKING.get(tracking, TRACKING["normal"])
-    cuts = [c - start for c in scene_cuts if start + 0.2 < c < end - 0.2]
-    bounds = [0.0] + cuts + [dur]
-    pieces: list[tuple[float, float, float, float]] = []
-    last_x = center
-    for a, b in zip(bounds[:-1], bounds[1:]):
-        xs = [(t, x) for t, x in found if a <= t < b]
-        if not xs:
-            pieces.append((a, b, last_x, last_x))
-            continue
-        # smooth inside the shot
-        sm, ema = [], xs[0][1]
-        for t, x in xs:
-            ema = alpha * x + (1 - alpha) * ema
-            sm.append((t, ema))
-        keys: list[tuple[float, float]] = []
-        k = a
-        while k < b - 1e-6:
-            window = [x for t, x in sm if k <= t < min(b, k + key_every)] or [keys[-1][1] if keys else sm[0][1]]
-            target = float(np.median(window)) - crop_w / 2
-            target = max(0.0, min(max_x, target))
-            if keys and abs(target - keys[-1][1]) < deadzone * src_w:
-                target = keys[-1][1]
-            keys.append((k, target))
-            k += key_every
-        # first key holds the shot's opening framing; ease between keys
-        for (t0, x0), nxt in zip(keys, keys[1:] + [(b, keys[-1][1])]):
-            t1, x1 = nxt
-            pieces.append((t0, t1, x0, x1 if t1 < b else x0))
-        last_x = keys[-1][1]
-    return {"layout": "crop", "crop_w": crop_w, "crop_h": crop_h, "pieces": _merge(pieces), "face_ratio": round(ratio, 2)}
+    key_every, deadzone = TRACKING.get(tracking, TRACKING["normal"])
+    cuts = track.merge_cuts([c - start for c in scene_cuts], seen.cuts if seen else [], dur)
+    pieces = _merge(track.follow(samples, cuts, dur, src_w, crop_w, key_every, deadzone))
+    return {"layout": "crop", "crop_w": crop_w, "crop_h": crop_h, "pieces": pieces, "face_ratio": round(ratio, 2),
+            "face_rows": track.face_rows(samples, pieces, crop_w, crop_h)}
 
 
 def _merge(pieces: list[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:

@@ -74,11 +74,12 @@ Use your own keys and don't share them. They stay on your PC, in `storage\settin
 3. Click **✨ Find clips** and wait. Clips appear with a score; higher means a stronger moment.
 4. **Adjust a clip** if you like:
    - change the title, hook (the text at the top), start or end;
+   - **📝 Post text** writes a YouTube title, caption and hashtags to copy (needs a key);
    - **💡 Ideas** suggests hooks and cover titles (needs a key);
    - **✎ Captions** lets you fix any wrong words.
 5. Click **⚡ Preview** to check a quick, low-quality version.
 6. Click **Export** for the final 1080×1920 video.
-7. Click **📂 Open exports** to see the MP4 and its cover picture, ready for Reels or Shorts.
+7. Click **📂 Open exports** to see the MP4, its cover picture and the post text, ready for Reels or Shorts.
 
 Caption style, colours, framing and music are in the project's own **⚙ Settings** tab. **★ Use as default for new
 projects** keeps your choices. The [README](README.md#settings-you-can-change) explains every setting.
