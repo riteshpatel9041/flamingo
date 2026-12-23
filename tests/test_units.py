@@ -739,3 +739,20 @@ def test_word_check_only_points_at_words_that_are_there(monkeypatch):
     monkeypatch.setattr(languages_ai.llm, "ask_json", lambda *a, **k: ({"fixes": fixes}, "groq"))
     assert languages_ai.check_captions(["junoonli ni", "bhai kesi"]) == [
         {"line": 0, "wrong": "junoonli", "right": "genuinely"}, {"line": 1, "wrong": "kesi", "right": ""}]
+
+
+def test_stopping_a_program_also_stops_the_one_it_started(tmp_path):
+    """Chocolatey's ffmpeg.exe is a small launcher: the real FFmpeg is its child and must not live on."""
+    import subprocess
+    import sys
+    import time
+    from app.media import stop_process
+    held = tmp_path / "held.bin"
+    child = f"import time; f = open(r'{held}', 'wb'); print('ready', flush=True); time.sleep(20)"
+    launcher = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"
+    proc = subprocess.Popen([sys.executable, "-c", launcher], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "ready"
+    began = time.time()
+    stop_process(proc, held)
+    assert proc.poll() is not None and not held.exists() and time.time() - began < 10
+    stop_process(proc, held)  # already gone: nothing to do

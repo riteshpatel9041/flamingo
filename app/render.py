@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from app.config import FFMPEG, FONTS_DIR, load_settings
-from app.media import MediaError, input_args, nvenc_available, probe, require_ffmpeg
+from app.media import MediaError, input_args, nvenc_available, probe, require_ffmpeg, stop_process
 from app.reels import zoom_expr
 from app.reframe import crop_x_expr
 
@@ -262,9 +262,7 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
             err = proc.stderr.read()
             proc.wait()
         except BaseException:
-            proc.kill()  # cancelled: don't leave FFmpeg running
-            proc.wait()
-            part.unlink(missing_ok=True)
+            stop_process(proc, part)  # cancelled: don't leave FFmpeg running
             raise
         if proc.returncode == 0 and part.is_file() and part.stat().st_size > 1000:
             problem = _check_output(part, dur, want_audio=separate_audio)

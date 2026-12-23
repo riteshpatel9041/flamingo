@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -182,6 +184,31 @@ def sample_frames(src: str, start: float, duration: float, *, fps: float = 2.0, 
         proc.stdout.close()
         proc.kill()
         proc.wait()
+
+
+def stop_process(proc: subprocess.Popen, leftover: Path | None = None) -> None:
+    """Stop a program and anything it started, then delete its unfinished file.
+
+    Some installs (Chocolatey, Scoop) put a small launcher in place of ffmpeg.exe: stopping only that would leave
+    the real FFmpeg running."""
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                               creationflags=_NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        proc.kill()
+        proc.wait()
+    if leftover is None:
+        return
+    for _ in range(20):  # Windows can hold on to the file for a moment after the program is gone
+        try:
+            leftover.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            time.sleep(0.1)
+    log.warning("Could not delete the unfinished file %s", leftover)
 
 
 @lru_cache(maxsize=1)
