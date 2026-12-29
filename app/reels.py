@@ -36,11 +36,12 @@ _STRONG = {
 # --------------------------------------------------------------------------- timeline
 
 def keep_segments(words: list[dict], clip_len: float, gap: float | None, tight_end: bool,
-                  silences: list[tuple[float, float]] | None = None) -> list[tuple[float, float]]:
+                  silences: list[tuple[float, float]] | None = None, keep_until: float = 0.0) -> list[tuple[float, float]]:
     """Source ranges to keep, in order: pauses longer than `gap` removed; optionally end after the last word.
 
     `silences` (measured from the audio) are preferred: speech-to-text word timings often swallow the pause
-    that follows a word. Without them, gaps between words are used."""
+    that follows a word. Without them, gaps between words are used.
+    `keep_until`: a tight ending never cuts before this (laughter after the last word is part of the clip)."""
     ws = sorted((w for w in words if w["e"] > 0 and w["s"] < clip_len), key=lambda w: w["s"])
     if not ws:
         return [(0.0, round(clip_len, 3))]
@@ -51,6 +52,7 @@ def keep_segments(words: list[dict], clip_len: float, gap: float | None, tight_e
         for a, b in pauses:  # the last word "ends" inside a trailing silence: stop where the sound stops
             if a < end <= b + 0.05 and a > ws[-1]["s"]:
                 end = min(end, a + TAIL)
+        end = min(clip_len, max(end, keep_until))
     if gap is None:
         return [(0.0, round(end, 3))]
     start = 0.0

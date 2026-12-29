@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import __version__, gpu, languages_ai, llm, options as optmod, projects
+from app import __version__, facebook, gpu, languages_ai, llm, options as optmod, projects
 from app.config import (EXPORTS_DIR, SettingsError, FFMPEG, FONTS_DIR, VIDEO_EXTENSIONS, WEB_DIR, YUNET_MODEL, load_settings,
                         public_settings, save_settings)
 from app.jobs import jobs
@@ -38,7 +38,7 @@ async def lifespan(_: FastAPI):
     for p in projects.list_projects():
         if p["status"] == "analyzing":
             proj = projects.load(p["id"])
-            proj.update(status="error", error="Analysis was interrupted (app closed). Click Re-analyse.")
+            proj.update(status="error", error="Analysis was interrupted (app closed). Press Find clips again.")
             projects.save(proj)
     log.info("Flamingo %s ready", __version__)
     yield
@@ -98,10 +98,7 @@ async def status():
 @app.get("/api/options")
 async def options():
     return {"schema": optmod.OPTION_SCHEMA, "defaults": optmod.DEFAULTS, "length_presets": optmod.LENGTH_PRESETS,
-            "reels_preset": {k: optmod.DEFAULTS[k] for k in optmod.REELS_KEYS},
-            # kept for older UI code
-            "languages": optmod.LANGUAGES, "scripts": optmod.SCRIPTS, "layouts": optmod.LAYOUTS,
-            "styles": optmod.SCHEMA["style"]["options"]}
+            "reels_preset": {k: optmod.DEFAULTS[k] for k in optmod.REELS_KEYS}}
 
 
 @app.get("/api/settings")
@@ -113,6 +110,12 @@ async def get_settings():
 async def post_settings(payload: dict):
     save_settings(payload)
     return public_settings()
+
+
+@app.get("/api/facebook/pages")
+async def facebook_pages():
+    folder = load_settings()["facebook_folder"]
+    return {"folder": folder, "pages": await run_in_threadpool(facebook.pages, folder)}
 
 
 @app.post("/api/settings/test")
@@ -183,11 +186,27 @@ async def list_projects():
     return await run_in_threadpool(projects.list_projects)
 
 
+def _submit_render(pid: str, clip: dict):
+    return jobs.submit("render", f"Rendering “{(clip.get('title') or 'clip')[:50]}”",
+                       lambda ctx: projects.render_clip(ctx, pid, clip["id"]), project_id=pid)
+
+
+def _analyse_new(ctx, pid: str) -> dict:
+    """First analysis of a video; its clips are then exported too if the project asks for that. Re-analysing never
+    does this: it finds new clips, and with automatic posting similar ones would go out a second time."""
+    result = projects.analyse(ctx, pid)
+    project = projects.load(pid)
+    if projects.normalise_options(project["options"])["auto_export"]:
+        for clip in project["clips"]:
+            _submit_render(pid, clip)
+    return result
+
+
 @app.post("/api/projects")
 async def create_project(body: CreateIn):
     project = await run_in_threadpool(projects.create, body.source, body.options)
     job = jobs.submit("analyze", f"Analysing {project['title'][:60]}",
-                      lambda ctx: projects.analyse(ctx, project["id"]), project_id=project["id"])
+                      lambda ctx: _analyse_new(ctx, project["id"]), project_id=project["id"])
     return {"project": project, "job": job.public()}
 
 
@@ -233,6 +252,12 @@ async def set_options(pid: str, body: dict):
 async def patch_clip(pid: str, cid: str, body: dict):
     clip = await run_in_threadpool(projects.update_clip, pid, cid, body)
     return {k: v for k, v in clip.items() if k not in ("captions", "plan_cache", "cover_cache")}
+
+
+@app.get("/api/projects/{pid}/clips/{cid}/words")
+async def clip_words(pid: str, cid: str):
+    """Words in and around a clip, to set its first and last word by clicking."""
+    return {"words": await run_in_threadpool(projects.words_around, pid, cid)}
 
 
 class NewClipIn(BaseModel):
@@ -303,10 +328,7 @@ async def render_clips(pid: str, body: dict):
         projects.save(project)
     out = []
     for cid in ids:
-        clip = projects._find_clip(project, cid)
-        job = jobs.submit("render", f"Rendering “{(clip.get('title') or 'clip')[:50]}”",
-                          lambda ctx, cid=cid: projects.render_clip(ctx, pid, cid), project_id=pid)
-        out.append(job.public())
+        out.append(_submit_render(pid, projects._find_clip(project, cid)).public())
     return {"jobs": out}
 
 
@@ -332,6 +354,19 @@ async def clip_ideas(pid: str, cid: str):
 async def write_post(pid: str, cid: str):
     """YouTube title, caption and hashtags for this clip (written again each time it is asked)."""
     return await run_in_threadpool(projects.write_post, pid, cid)
+
+
+class SendIn(BaseModel):
+    pages: list[str]
+    again: bool = False
+
+
+@app.post("/api/projects/{pid}/clips/{cid}/facebook")
+async def send_to_facebook(pid: str, cid: str, body: SendIn):
+    """Hand an exported clip to Page folders PostGenie watches; `again` allows Pages that already have it."""
+    if any(j["project_id"] == pid and j["kind"] == "render" for j in jobs.active()):
+        raise HTTPException(409, "Wait for the running export to finish")
+    return await run_in_threadpool(projects.send_to_facebook, pid, cid, body.pages, body.again)
 
 
 @app.post("/api/projects/{pid}/clips/{cid}/preview")

@@ -79,16 +79,18 @@ def download_audio(url: str, out_dir: Path, progress=lambda p, m: None) -> Path:
 def stream_urls(url: str, quality: str = "render") -> dict:
     """Direct media URLs: {"video": url, "audio": url|None, "width", "height"}.
 
-    quality: "render" (best <=1080p), "faces" (<=360p for face tracking) or "scan" (<=240p for scene cuts)."""
+    quality: "render" (best <=1080p), "sharp" (1440p, for pictures that are cropped and enlarged), "faces" (<=360p for face tracking) or "scan" (<=240p for scene cuts)."""
     key = (url, quality)
     hit = _url_cache.get(key)
     if hit and time.time() - hit[0] < _URL_TTL:
         return hit[1]
     # Prefer MP4/H.264 + M4A: their seek index sits at the start, so FFmpeg can jump straight to a clip
     # (YouTube's WebM streams make it read from the beginning), and the GPU decodes H.264 natively.
+    normal = ("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080][vcodec!*=av01]+ba"
+              "/bv*[height<=1080]+ba/b[height<=1080]/b")
     fmt = {
-        "render": ("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080][vcodec!*=av01]+ba"
-                   "/bv*[height<=1080]+ba/b[height<=1080]/b"),
+        "render": normal,
+        "sharp": f"bv*[height>1080][height<=1440][ext=mp4][protocol=https][dynamic_range=?SDR]+ba[ext=m4a]/{normal}",
         "faces": "bv*[height<=360][vcodec^=avc1]/bv*[height<=360][vcodec!*=av01]/bv*[height<=480]/wv*/b",
     }.get(quality, "bv*[height<=240][vcodec^=avc1]/bv*[height<=240]/wv*/b")
     try:

@@ -10,7 +10,7 @@ const DEVANAGARI = /[ऀ-ॿ]/;
 const state = {
   schema: [], specs: {}, defaults: {}, presets: {},
   current: null, project: null, jobs: new Map(),
-  tab: "clips", sort: "score", capClip: null, capLines: [],
+  tab: "clips", sort: "score", capClip: null, capLines: [], fbPages: [], fbClip: null, trim: null, more: new Set(),
 };
 
 async function api(path, opts = {}) {
@@ -45,6 +45,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   } catch (e) { toast("Could not reach the Flamingo server: " + e.message, true); }
   renderNewOptions();
   refreshStatus();
+  await loadPages();
   const list = await loadProjects();
   connectEvents();
   const last = lsGet("flamingo.project");
@@ -67,6 +68,11 @@ function bindUi() {
   $("#btnCapSave").onclick = saveCaptions;
   $("#btnCapCheck").onclick = checkCaptions;
   $("#capScript").onchange = () => loadCaptions();
+  $("#btnTrimClose").onclick = () => $("#dlgTrim").close();
+  $("#btnTrimSave").onclick = saveTrim;
+  $("#dlgTrim").addEventListener("close", () => { $("#trimScreen").innerHTML = ""; state.trim = null; });
+  $("#btnFbClose").onclick = () => $("#dlgFacebook").close();
+  $("#btnFbSend").onclick = sendToFacebook;
   $("#btnAddClose").onclick = () => $("#dlgAddClip").close();
   $("#btnAddSave").onclick = addClip;
 }
@@ -89,6 +95,12 @@ function fieldHtml(spec, value) {
       return `<label class="switch"><input type="checkbox" data-k="${k}" ${value ? "checked" : ""}> ${label}</label>`;
     case "color":
       return `<div class="field"><label class="lbl">${label}</label><input type="color" data-k="${k}" value="${esc(value)}"></div>`;
+    case "pages": {
+      const on = splitPages(value), all = [...new Set([...state.fbPages, ...on])];
+      return `<div class="field"><label class="lbl">${label}</label><input type="hidden" data-k="${k}" value="${esc(value)}">${all.map((p) =>
+        `<label class="check"><input type="checkbox" data-page="${esc(p)}" ${on.includes(p) ? "checked" : ""}> ${esc(p)}${state.fbPages.includes(p) ? "" : " (folder not found)"}</label>`).join("")
+        || `<p class="hint">No Pages yet. Choose PostGenie's main folder in ⚙ Settings (top right).</p>`}</div>`;
+    }
     default:
       return `<div class="field"><label class="lbl">${label}</label><input type="text" data-k="${k}" maxlength="${spec.max_len || 200}"
         placeholder="${esc(spec.placeholder || "")}" value="${esc(value)}"></div>`;
@@ -128,6 +140,11 @@ function bindFields(root, onChange) {
       onChange(el.dataset.k, readField(el));
     });
   });
+  $$("[data-page]", root).forEach((box) => box.addEventListener("change", () => {
+    const field = box.closest(".field"), inp = $("[data-k]", field);
+    inp.value = $$("[data-page]:checked", field).map((x) => x.dataset.page).join("|");
+    inp.dispatchEvent(new Event("change"));
+  }));
   $$("[data-preset]", root).forEach((b) => b.onclick = () => {
     const [a, c] = b.dataset.preset.split(",").map(Number);
     $('[data-k="min_len"]', root).value = a; $('[data-k="max_len"]', root).value = c;
@@ -139,10 +156,12 @@ function bindFields(root, onChange) {
 /* ---------------------------------------------------------------- new project options (sidebar) */
 // Only the settings the user chose differently are remembered, so improved app defaults still reach
 // future projects. Older saves (a full copy of every setting) keep just the sidebar choices.
+// Where a video is posted is chosen for each video and never remembered, so none lands on the wrong Page.
+const PER_VIDEO = ["auto_facebook", "facebook_pages"];
 const SIDEBAR_KEYS = ["language", "max_clips", "focus", "script"];
 function saveDefaults(opts) {
   const diff = { _v: 2 };
-  for (const [k, v] of Object.entries(opts)) if (k in state.defaults && v !== state.defaults[k]) diff[k] = v;
+  for (const [k, v] of Object.entries(opts)) if (k in state.defaults && !PER_VIDEO.includes(k) && v !== state.defaults[k]) diff[k] = v;
   lsSet("flamingo.defaults", JSON.stringify(diff));
 }
 
@@ -151,7 +170,7 @@ function newDefaults() {
   try { saved = JSON.parse(lsGet("flamingo.defaults") || lsGet("flamingo.options") || "{}"); } catch { /* ignore */ }
   if (saved._v !== 2) saved = Object.fromEntries(SIDEBAR_KEYS.filter((k) => k in saved).map((k) => [k, saved[k]]));
   const o = { ...state.defaults };
-  for (const k of Object.keys(o)) if (saved[k] !== undefined) o[k] = saved[k];
+  for (const k of Object.keys(o)) if (saved[k] !== undefined && !PER_VIDEO.includes(k)) o[k] = saved[k];
   if (saved.length && saved.min_len === undefined && state.presets[saved.length]) [o.min_len, o.max_len] = state.presets[saved.length];
   return o;
 }
@@ -159,11 +178,15 @@ function newDefaults() {
 function renderNewOptions() {
   if (!state.schema.length) return;
   const o = newDefaults();
+  for (const k of PER_VIDEO) if (state.newOpts?.[k] !== undefined) o[k] = state.newOpts[k];  // keep what is ticked now
   state.newOpts = o;
-  $("#newOptions").innerHTML = `${fieldHtml(state.specs.language, o.language)}${lengthHtml(o)}
-    ${fieldHtml(state.specs.max_clips, o.max_clips)}${fieldHtml(state.specs.focus, o.focus)}
-    ${fieldHtml(state.specs.script, o.script)}${fieldHtml(state.specs.captions, o.captions)}
-    ${fieldHtml(state.specs.top_text, o.top_text)}`;
+  const fields = (...keys) => keys.filter((k) => state.specs[k]).map((k) => fieldHtml(state.specs[k], o[k])).join("");
+  const open = $("#newOptions details")?.open;
+  $("#newOptions").innerHTML = `${fields("mode")}${lengthHtml(o)}${fields("max_clips")}
+    <details class="fold" ${open ? "open" : ""}><summary>More options</summary>
+      ${fields("focus", "language", "script", "captions", "top_text", "ai_look", "auto_export")}</details>
+    ${state.fbPages.length || o.auto_facebook ? `<details class="fold" ${o.facebook_pages || o.auto_facebook ? "open" : ""}><summary>Facebook</summary>
+      ${fields("auto_facebook", "facebook_pages")}</details>` : ""}`;
   bindFields($("#newOptions"), (k, v) => {
     state.newOpts[k] = v;
     if (k === "min_len" || k === "max_len")
@@ -176,13 +199,11 @@ function renderNewOptions() {
 async function refreshStatus() {
   try {
     const s = await api("/api/status");
-    const chips = [
-      [s.ffmpeg, s.ffmpeg ? "FFmpeg" : "FFmpeg missing"],
-      [s.nvenc, s.nvenc ? "GPU encode" : "CPU encode"],
-      [s.groq || s.cuda_whisper, s.groq ? "Groq Whisper" : s.cuda_whisper ? "Local Whisper (GPU)" : "Local Whisper (CPU)"],
-      [s.ai.length > 0, s.ai.length ? "AI picks: " + s.ai.join(" + ") : "AI picks off (add key)"],
-    ];
-    $("#chips").innerHTML = chips.map(([on, t]) => `<span class="chip ${on ? "on" : "off"}">${esc(t)}</span>`).join("");
+    const names = { gemini: "Gemini", groq: "Groq", openai: "your own AI" };
+    const good = [s.nvenc ? "GPU" : "CPU", s.ai.length ? "AI: " + s.ai.map((x) => names[x] || x).join(" + ") : ""].filter(Boolean).join(" · ");
+    const how = `Speech: ${s.groq ? "Groq Whisper" : s.cuda_whisper ? "local Whisper on the GPU" : "local Whisper on the CPU"}`;
+    $("#chips").innerHTML = (s.ffmpeg ? `<span class="chip on" title="${esc(how)}">${esc(good)}</span>` : `<span class="chip off">FFmpeg is missing</span>`)
+      + (s.ai.length ? "" : `<span class="chip off">Add an AI key for better picks</span>`);
     if (!s.ffmpeg) toast("FFmpeg not found. Install it with: winget install Gyan.FFmpeg", true);
   } catch { /* server down */ }
 }
@@ -200,7 +221,7 @@ function connectEvents() {
     const finished = ["done", "error", "cancelled"].includes(job.status);
     if (finished && prev?.status !== job.status) {
       if (job.status === "error") toast(job.message, true);
-      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready!" : (job.label || "").startsWith("Cover") ? "Cover updated ✔" : (job.label || "").startsWith("Preview") ? "Preview ready ✔" : "Clip exported ✔");
+      else if (job.status === "done") toast(job.kind === "analyze" ? "Clips are ready" : (job.label || "").startsWith("Cover") ? "Cover updated" : (job.label || "").startsWith("Preview") ? "Preview ready" : "Clip exported");
       setTimeout(() => { state.jobs.delete(job.id); renderJobs(); }, job.status === "error" ? 8000 : 2500);
       loadProjects();
       if (job.project_id && job.project_id === state.current) openProject(state.current, true);
@@ -227,6 +248,7 @@ const projectBusy = (p) => [...state.jobs.values()].some((j) => j.project_id ===
 async function createProject() {
   const source = $("#source").value.trim();
   if (!source) { toast("Paste a YouTube link or pick a video file first.", true); return; }
+  if (state.newOpts?.auto_facebook && !state.newOpts.facebook_pages) { toast("Tick the Facebook Pages for this video, or turn off automatic posting.", true); return; }
   const btn = $("#btnCreate");
   btn.disabled = true; btn.textContent = "Checking source…";
   try {
@@ -234,22 +256,23 @@ async function createProject() {
     const { project, job } = await api("/api/projects", { method: "POST", body: { source, options } });
     state.jobs.set(job.id, job); renderJobs();
     $("#source").value = ""; $("#linkHint").hidden = true;
+    state.newOpts.facebook_pages = ""; renderNewOptions();  // the next video gets its own Pages
     await loadProjects();
     state.tab = "clips";
     openProject(project.id);
   } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.textContent = "✨ Find clips"; }
+  finally { btn.disabled = false; btn.textContent = "Find clips"; }
 }
 
 async function loadProjects() {
   try {
     const list = await api("/api/projects");
     $("#projectList").innerHTML = list.length ? list.map((p) => `
-      <div class="pitem ${p.id === state.current ? "active" : ""}" data-id="${p.id}">
-        <span>${p.kind === "url" ? "▶" : "🎬"}</span>
-        <div class="t" title="${esc(p.title)}">${esc(p.title)}<div class="m">${dur(p.duration)} · ${p.clips} clips</div></div>
-        <span class="badge ${esc(p.status)}">${esc(p.status)}</span>
-      </div>`).join("") : `<div class="empty">No projects yet.</div>`;
+      <button class="pitem ${p.id === state.current ? "active" : ""}" data-id="${p.id}" title="${esc(p.title)}">
+        <span class="pic" ${/^https:\/\/[^"'()\s]+$/.test(p.thumbnail || "") ? `style="background-image:url('${esc(p.thumbnail)}')"` : ""}>${p.thumbnail ? "" : "▶"}</span>
+        <span class="t"><div>${esc(p.title)}</div><div class="m">${dur(p.duration)} · ${p.clips} clip${p.clips === 1 ? "" : "s"}${p.pages ? " · → " + esc(splitPages(p.pages).join(", ")) : ""}</div></span>
+        <span class="badge ${esc(p.status)}">${esc({ analyzing: "Working", error: "Failed", new: "New" }[p.status] || p.status)}</span>
+      </button>`).join("") : `<div class="empty">No projects yet.</div>`;
     $$(".pitem", $("#projectList")).forEach((el) => el.onclick = () => openProject(el.dataset.id));
     return list;
   } catch { return null; }
@@ -276,25 +299,26 @@ function renderProject() {
   const p = state.project;
   const busy = projectBusy(p);
   const langName = { en: "English", hi: "Hindi", hinglish: "Hinglish" }[p.language] || "—";
-  const methodName = { gemini: "Gemini", groq: "Groq AI", openai: "OpenAI-compatible", heuristic: "built-in scorer" }[p.method] || "—";
+  const methodName = { gemini: "Gemini", groq: "Groq", openai: "your own AI", heuristic: "the built-in scorer", action: "motion and sound" }[p.method] || "—";
+  const silent = p.status === "ready" && !p.engine && p.clips.some((c) => c.parts);
   const selected = p.clips.filter((c) => c.selected !== false).length;
   $("#projectView").innerHTML = `
     <div class="phead">
       <h1>${esc(p.title)}</h1>
-      <button class="btn" id="btnReanalyze" ${busy ? "disabled" : ""} title="Find clips again with this project's settings">↻ Re-analyse</button>
-      <button class="btn" id="btnFolder">📂 Open exports</button>
-      <button class="btn ghost danger" id="btnDelete" title="Delete project">🗑</button>
+      <button class="btn" id="btnReanalyze" ${busy ? "disabled" : ""} title="Find clips again with this project's settings">Find clips again</button>
+      <button class="btn" id="btnFolder">Open exports</button>
+      <button class="btn ghost danger" id="btnDelete">Delete</button>
     </div>
     <div class="pmeta">
-      <span>${p.source.kind === "url" ? "YouTube / link" : "Local file"}</span><span>${dur(p.source.duration)}</span>
-      <span>${p.source.width}×${p.source.height}</span><span>Language: ${esc(langName)}</span>
-      ${p.engine ? `<span>Transcribed by ${esc(p.engine)}</span>` : ""}<span>Picked by ${esc(methodName)}</span>
+      <span>${dur(p.source.duration)}</span><span>${p.source.width}×${p.source.height}</span>
+      ${p.status !== "ready" ? "" : silent ? `<span>No talking, picked by picture (${esc(methodName)})</span>`
+        : `<span>${esc(langName)}</span><span title="Transcribed by ${esc(p.engine)}">Picked by ${esc(methodName)}</span>`}
     </div>
     ${p.error ? `<div class="perr">${esc(p.error)}</div>` : ""}
     <div id="bannerSlot"></div>
     <div class="tabs">
-      <button class="tab ${state.tab === "clips" ? "on" : ""}" data-tab="clips">🎬 Clips (${p.clips.length})</button>
-      <button class="tab ${state.tab === "settings" ? "on" : ""}" data-tab="settings">⚙ Settings</button>
+      <button class="tab ${state.tab === "clips" ? "on" : ""}" data-tab="clips">Clips (${p.clips.length})</button>
+      <button class="tab ${state.tab === "settings" ? "on" : ""}" data-tab="settings">Settings</button>
     </div>
     <div id="tabBody"></div>`;
   $("#btnReanalyze").onclick = () => reanalyse();
@@ -310,7 +334,7 @@ function updateBanner() {
   if (!slot) return;
   const p = state.project;
   slot.innerHTML = analysisOutdated(p) ? `<div class="banner">Clip-finding settings changed since the last analysis.
-    <span class="spacer"></span><button class="btn small" id="btnReanalyze2" ${projectBusy(p) ? "disabled" : ""}>↻ Re-analyse now</button></div>` : "";
+    <span class="spacer"></span><button class="btn small" id="btnReanalyze2" ${projectBusy(p) ? "disabled" : ""}>Find clips again</button></div>` : "";
   if ($("#btnReanalyze2")) $("#btnReanalyze2").onclick = () => reanalyse(true);
 }
 
@@ -328,19 +352,17 @@ function renderClipsTab(selected) {
   if (p.status === "analyzing" || p.status === "new") { body.innerHTML = `<div class="empty">Analysing… clips will appear here.</div>`; return; }
   body.innerHTML = `
     <div class="toolbar">
-      <button class="btn small" id="btnAll">Select all</button>
-      <button class="btn small" id="btnNone">Select none</button>
+      <label class="check" style="margin:0"><input type="checkbox" id="btnAll" ${p.clips.length && selected === p.clips.length ? "checked" : ""}> Select all</label>
       <select id="sortBy"><option value="score">Best first</option><option value="time">Timeline order</option></select>
       <button class="btn small" id="btnAdd" ${p.status !== "ready" ? "disabled" : ""}>＋ Add clip</button>
       <span class="spacer"></span><span class="count">${selected} of ${p.clips.length} selected</span>
-      <button class="btn primary" id="btnRenderSel" ${!selected ? "disabled" : ""}>⬇ Export selected</button>
+      <button class="btn primary" id="btnRenderSel" ${!selected ? "disabled" : ""}>Export selected</button>
     </div>
-    ${p.clips.length ? "" : `<div class="empty">No clips. Try a wider clip length in ⚙ Settings, then Re-analyse.</div>`}
+    ${p.clips.length ? "" : `<div class="empty">No clips. Try a wider clip length in Settings, then press Find clips again.</div>`}
     <div class="clips">${sortedClips().map(clipCard).join("")}</div>`;
   $("#sortBy").value = state.sort;
   $("#sortBy").onchange = (e) => { state.sort = e.target.value; renderProject(); };
-  $("#btnAll").onclick = () => selectAll(true);
-  $("#btnNone").onclick = () => selectAll(false);
+  $("#btnAll").onchange = (e) => selectAll(e.target.checked);
   $("#btnAdd").onclick = openAddClip;
   $("#btnRenderSel").onclick = () => renderClips(p.clips.filter((c) => c.selected !== false).map((c) => c.id));
   p.clips.forEach(bindClip);
@@ -354,14 +376,29 @@ async function selectAll(on) {
   renderProject();
 }
 
+const clipLen = (c) => c.parts ? c.parts.reduce((t, [a, b]) => t + b - a, 0) : c.end - c.start;
+const youtube = (from, to, play = false) => `<iframe loading="lazy" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen
+  src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(state.project.source.video_id)}?start=${Math.floor(from)}&end=${Math.ceil(to)}&rel=0&autoplay=${play ? 1 : 0}"></iframe>`;
+
 function preview(c) {
   const p = state.project;
-  if (p.source.kind === "url" && p.source.is_youtube)
-    return `<iframe loading="lazy" allow="encrypted-media; picture-in-picture" allowfullscreen
-      src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(p.source.video_id)}?start=${Math.floor(c.start)}&end=${Math.ceil(c.end)}&rel=0&modestbranding=1"></iframe>`;
-  if (p.source.kind === "file")
-    return `<video preload="none" controls data-start="${c.start}" data-end="${c.end}" src="/api/projects/${p.id}/media#t=${c.start},${c.end}"></video>`;
-  return `<div class="empty" style="padding:20px">Preview not available</div>`;
+  const [from, to] = c.parts ? c.parts[0] : [c.start, c.end];
+  if (p.source.kind === "url" && p.source.is_youtube) return youtube(from, to);
+  if (p.source.kind === "file") return `<video preload="metadata" controls src="/api/projects/${p.id}/media#t=${from}"></video>`;
+  return `<div class="empty">Preview not available</div>`;
+}
+
+/** Play only these ranges of a source video, one after another. */
+function playRanges(v, ranges) {
+  let i = 0;
+  v.addEventListener("play", () => {
+    const at = ranges.findIndex(([a, b]) => v.currentTime >= a - 0.3 && v.currentTime < b - 0.05);
+    if (at >= 0) i = at; else { i = 0; v.currentTime = ranges[0][0]; }
+  });
+  v.addEventListener("timeupdate", () => {
+    if (v.paused || v.seeking || v.currentTime < ranges[i][1]) return;
+    if (i + 1 < ranges.length) v.currentTime = ranges[++i][0]; else v.pause();
+  });
 }
 
 function previewShape() {
@@ -375,58 +412,64 @@ function clipCard(c) {
   const r = c.render;
   const pv = c.preview;
   const o = state.project.options;
-  const len = c.end - c.start;
-  const outOfRange = len < o.min_len - 1 || len > o.max_len + 1;
-  const srcLabel = c.source === "manual" ? "yours" : c.source === "auto" ? "auto" : "AI";
+  const len = clipLen(c);
+  const outOfRange = len < o.min_len - 1 || len > o.max_len + 3;
+  const said = c.text || c.sees || "";
+  const names = { hook: ["Hook", "Would a stranger stop scrolling?"], payoff: ["Payoff", "Does the ending deliver?"],
+    clear: ["Clear", "Does it make sense on its own?"], feeling: ["Feeling", "Funny, surprising, moving or useful?"] };
   return `
-  <div class="clip ${c.selected === false ? "unselected" : ""}" data-clip="${c.id}">
-    <div class="preview" style="${previewShape()}">${preview(c)}
-      ${c.source === "manual" ? "" : `<span class="score" title="Predicted strength">${c.score}</span>`}
-      <span class="badges"><span class="${c.source === "manual" ? "manual" : ""}">${srcLabel}</span></span></div>
+  <article class="clip ${c.selected === false ? "unselected" : ""}" data-clip="${c.id}">
+    <div class="preview" style="${previewShape()}">${preview(c)}</div>
     <div class="cbody">
-      <input class="title" data-f="title" value="${esc(c.title)}" title="Title (also the file name)">
-      <input data-f="hook" value="${esc(c.hook)}" placeholder="Hook line (top text)" title="Hook">
-      ${o.cover === "designed" ? `<input data-f="cover_text" value="${esc(c.cover_text || "")}" maxlength="60"
-        placeholder="Cover text: AI writes it on export · *word* = coloured" title="Big text on the cover image (2-4 words work best)">` : ""}
-      <div class="ideas">
-        <button class="btn small ghost" data-act="ideas" title="AI writes 3 hook lines${o.cover === "designed" ? " and 3 cover titles" : ""} to pick from">💡 Ideas</button>
-        ${ideaChips(c, "hooks", "hook", "Hook")}
-        ${o.cover === "designed" ? ideaChips(c, "covers", "cover_text", "Cover") : ""}
-      </div>
-      <div class="times">
-        <div><label class="lbl">Start (s) · ${fmt(c.start)}</label><input type="number" step="0.1" min="0" data-f="start" value="${c.start}"></div>
-        <div><label class="lbl">End (s) · ${fmt(c.end)}</label><input type="number" step="0.1" min="0" data-f="end" value="${c.end}"></div>
-        <div class="dur ${outOfRange ? "bad" : ""}" title="${outOfRange ? "Outside the clip length in Settings" : "Clip length"}">${len.toFixed(1)}s</div>
-      </div>
-      <div class="reason">${esc(c.reason)}</div>
-      <div class="ctext" title="Click to expand">${esc(c.text)}</div>
+      <div class="tagline">
+        <input type="checkbox" data-f="selected" title="Include in Export selected" aria-label="Include in Export selected" ${c.selected === false ? "" : "checked"}>
+        ${c.source === "manual" ? `<span>Added by you</span>` : `<span class="score" title="Predicted strength out of 100">${c.score}</span>`}
+        <span class="${outOfRange ? "bad" : ""}" title="${outOfRange ? "Outside the clip length in Settings" : "Clip length"}">${len.toFixed(1)} s</span>
+        <span class="spacer"></span><span>${c.parts ? `${c.parts.length} shot${c.parts.length > 1 ? "s" : ""}` : `${fmt(c.start)} – ${fmt(c.end)}`}</span></div>
+      <input class="title" data-f="title" value="${esc(c.title)}" title="Title (also the file name)" aria-label="Title">
+      <input class="hook" data-f="hook" value="${esc(c.hook)}" placeholder="Text at the top of the video" title="Text at the top of the video" aria-label="Text at the top of the video">
+      ${c.ratings ? `<div class="ratings" title="Rated by the AI, 0 to 10">${Object.entries(names).map(([k, [n, why]]) =>
+        `<span title="${why}">${n} ${c.ratings[k]}<i style="--v:${c.ratings[k] * 10}%"></i></span>`).join("")}</div>` : ""}
+      ${c.reason && c.source !== "manual" ? `<div class="reason">${esc(c.reason)}</div>` : ""}
+      ${said ? `<div class="ctext" title="Click to show all">${c.text ? "" : "Shows: "}${esc(said)}</div>` : ""}
       <div class="cactions">
-        <label class="check" style="margin:0"><input type="checkbox" data-f="selected" ${c.selected === false ? "" : "checked"}> Export</label>
+        <button class="btn small" data-act="trim" title="${c.parts ? "Choose the shots" : "Set the start and end by clicking words"}">${c.parts ? "Shots" : "Trim"}</button>
+        <button class="btn small" data-act="quick" title="Quick small render of the final cut, to check before exporting">Preview</button>
         <span class="spacer"></span>
-        <button class="btn small ghost danger" data-act="delete" title="Remove this clip">🗑</button>
-        <button class="btn small" data-act="captions">✎ Captions</button>
-        <button class="btn small" data-act="post" title="AI writes a YouTube title, caption and hashtags">📝 Post text</button>
-        <button class="btn small" data-act="quick" title="Fast low-res render of the final cut (captions, cuts, zooms) to check before exporting">⚡ Preview</button>
-        <button class="btn small primary" data-act="render">${r ? "Re-export" : "Export"}</button>
+        <button class="btn small primary" data-act="render">${r ? "Export again" : "Export"}</button>
       </div>
+      <details class="fold more" ${state.more.has(c.id) ? "open" : ""}><summary>More</summary>
+        ${o.cover === "designed" ? `<label class="lbl">Cover text (*word* = coloured)</label><input data-f="cover_text" value="${esc(c.cover_text || "")}" maxlength="60"
+          placeholder="The AI writes it on export" title="Big text on the cover image. 2-4 words work best.">` : ""}
+        ${ideaChips(c, "hooks", "hook", "Top text")}
+        ${o.cover === "designed" ? ideaChips(c, "covers", "cover_text", "Cover") : ""}
+        <div class="tools">
+          <button class="btn small ghost" data-act="ideas" title="AI writes 3 top texts${o.cover === "designed" ? " and 3 cover titles" : ""} to pick from">💡 Ideas</button>
+          <button class="btn small ghost" data-act="post" title="AI writes a YouTube title, caption and hashtags">📝 Post text</button>
+          ${c.parts ? "" : `<button class="btn small ghost" data-act="captions">✎ Captions</button>`}
+          <button class="btn small ghost danger" data-act="delete">Remove clip</button>
+        </div></details>
       ${postBox(c)}
     </div>
     ${pv ? `<div class="rendered quickcut"><video controls preload="metadata" src="${esc(pv.url)}?v=${Math.round(pv.at || 0)}"></video>
-      <div class="info"><b>⚡ Quick preview</b><span>540p check of the final cut, not the export file</span>
+      <div class="info"><b>Quick preview</b><span>A small copy to check, not the export</span>
       <span>${(+pv.seconds).toFixed(1)}s · ${esc(pv.layout || "")} · made ${new Date(pv.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
       ${pv.own_subs ? `<span>📝 Video has its own subtitles: full frame</span>` : ""}
-      <span class="muted">Changed a setting? Press ⚡ Preview again.</span></div></div>` : ""}
+      <span>Changed something? Press Preview again.</span></div></div>` : ""}
     ${r ? `<div class="rendered"><video controls preload="metadata" src="${esc(r.url)}?v=${Math.round(r.at || 0)}"></video>
       ${r.cover ? `<a href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" target="_blank" title="Open the cover image"><img class="cover" alt="Cover" src="${esc(r.cover)}?v=${Math.round(r.at || 0)}"></a>` : ""}
-      <div class="info"><b>Exported ✔</b><span>${esc(r.file)}</span>
+      <div class="info"><b>Exported</b><span>${esc(r.file)}</span>
       <span>${r.size_mb} MB · ${esc(r.layout)} · ${esc(r.script)}${r.resolution ? " · " + esc(r.resolution) + "p" : ""}</span>
       ${r.own_subs ? `<span title="Change this under Framing → Video has its own subtitles">📝 Video has its own subtitles: full frame${r.script === "none" ? ", our captions skipped" : ""}</span>` : ""}
-      ${r.seconds ? `<span>${(+r.seconds).toFixed(1)}s${r.cold_open ? " · cold open" : ""}${r.cuts ? ` · ${r.cuts} pause${r.cuts > 1 ? "s" : ""} cut` : ""}</span>` : ""}
+      ${r.seconds ? `<span>${(+r.seconds).toFixed(1)}s${r.cold_open ? " · cold open" : ""}${r.cuts ? ` · ${r.cuts} pause${r.cuts > 1 ? "s" : ""} cut out` : ""}</span>` : ""}
       <div class="row"><a class="btn small" href="${esc(r.url)}" download>Download</a>
-        ${r.cover ? `<a class="btn small ghost" href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" download title="Cover image for the Reel">🖼 Cover</a>` : ""}</div>
-      ${o.cover === "designed" ? `<div class="row"><button class="btn small ghost" data-act="cover" title="Remake the cover with the current cover text">↻ Update cover</button>
-        <button class="btn small ghost" data-act="cover-next" title="Use the next-best face">🎲 Next face</button></div>` : ""}</div></div>` : ""}
-  </div>`;
+        ${r.cover ? `<a class="btn small ghost" href="${esc(r.cover)}?v=${Math.round(r.at || 0)}" download title="Cover image for the Reel">Cover</a>` : ""}
+        <button class="btn small" data-act="facebook" title="Send this clip and its post text to your Facebook Pages">Send to Facebook</button></div>
+      ${sentPages(c).length ? `<span>Sent to ${esc(sentPages(c).join(", "))} ✔ See PostGenie for the posting times.</span>` : ""}
+      ${c.facebook?.error ? `<span style="color:var(--err)">Not sent to Facebook: ${esc(c.facebook.error)}</span>` : ""}
+      ${o.cover === "designed" ? `<div class="row"><button class="btn small ghost" data-act="cover" title="Remake the cover with the current cover text">Update cover</button>
+        <button class="btn small ghost" data-act="cover-next" title="Try the next-best moment">Next picture</button></div>` : ""}</div></div>` : ""}
+  </article>`;
 }
 
 function bindClip(c) {
@@ -434,17 +477,20 @@ function bindClip(c) {
   if (!el) return;
   $$("[data-f]", el).forEach((inp) => inp.addEventListener("change", async () => {
     const f = inp.dataset.f;
-    const value = f === "selected" ? inp.checked : f === "start" || f === "end" ? parseFloat(inp.value) : inp.value;
+    const value = f === "selected" ? inp.checked : inp.value;
     try {
       const updated = await api(`/api/projects/${state.current}/clips/${c.id}`, { method: "PATCH", body: { [f]: value } });
       Object.assign(c, updated);
-      if (f === "start" || f === "end") { el.outerHTML = clipCard(c); bindClip(c); }
       if (f === "selected") renderProject();
     } catch (e) { toast(e.message, true); inp.value = c[f]; }
   }));
-  $(".ctext", el).onclick = (e) => e.currentTarget.classList.toggle("open");
+  const words = $(".ctext", el);
+  if (words) words.onclick = () => words.classList.toggle("open");
+  $(".more", el).ontoggle = (e) => state.more[e.target.open ? "add" : "delete"](c.id);
+  $('[data-act="trim"]', el).onclick = () => openTrim(c);
   $('[data-act="render"]', el).onclick = () => renderClips([c.id]);
-  $('[data-act="captions"]', el).onclick = () => openCaptions(c);
+  const cap = $('[data-act="captions"]', el);
+  if (cap) cap.onclick = () => openCaptions(c);
   $('[data-act="post"]', el).onclick = (e) => getPost(c, e.currentTarget);
   $$("[data-copy]", el).forEach((b) => b.onclick = () => copyText(postText(c.post, b.dataset.copy)));
   $('[data-act="quick"]', el).onclick = () => quickPreview(c);
@@ -455,15 +501,118 @@ function bindClip(c) {
     inp.value = b.dataset.text;
     inp.dispatchEvent(new Event("change"));
     $$(`[data-idea="${b.dataset.idea}"]`, el).forEach((x) => x.classList.toggle("on", x === b));
-    if (b.dataset.idea === "cover_text" && c.render) toast("Cover text set. Press ↻ Update cover to apply it.");
+    if (b.dataset.idea === "cover_text" && c.render) toast("Cover text set. Press Update cover to apply it.");
   });
   $('[data-act="delete"]', el).onclick = () => deleteClip(c);
+  const fb = $('[data-act="facebook"]', el);
+  if (fb) fb.onclick = () => openFacebook(c);
   for (const [act, next] of [["cover", false], ["cover-next", true]]) {
     const b = $(`[data-act="${act}"]`, el);
     if (b) b.onclick = () => redoCover(c, next);
   }
   const v = $(".preview video", el);
-  if (v) v.addEventListener("timeupdate", () => { if (v.currentTime >= +v.dataset.end) v.pause(); });
+  if (v) playRanges(v, c.parts || [[c.start, c.end]]);
+}
+
+function redrawClip(c) {
+  const el = document.querySelector(`[data-clip="${c.id}"]`);
+  if (el) { el.outerHTML = clipCard(c); bindClip(c); }
+}
+
+/* ---------------------------------------------------------------- start and end (or the shots of a wordless clip) */
+async function openTrim(c) {
+  const t = state.trim = { clip: c, start: c.start, end: c.end, parts: c.parts ? c.parts.map((p) => [...p]) : null, words: [], pick: "start" };
+  $("#trimTitle").textContent = t.parts ? "Choose the shots" : "Set start and end";
+  $("#trimHint").textContent = t.parts ? "The first shot is what people see first, so put the strongest one there."
+    : "Click the word the clip should start with, then the word it should end with.";
+  $("#trimBody").innerHTML = `<div class="empty">Loading…</div>`;
+  $("#trimEdges").innerHTML = "";
+  $("#dlgTrim").showModal();
+  playPiece(t.parts ? t.parts[0][0] : c.start, t.parts ? t.parts[0][1] : c.end, false);
+  if (!t.parts) {
+    try { t.words = (await api(`/api/projects/${state.current}/clips/${c.id}/words`)).words; }
+    catch (e) { toast(e.message, true); }
+    if (state.trim !== t) return;  // closed, or another clip was opened
+  }
+  drawTrim();
+  $("#trimBody .in")?.scrollIntoView({ block: "center" });
+}
+
+function playPiece(from, to, play = true) {
+  const src = state.project.source, box = $("#trimScreen");
+  if (src.kind === "url") { box.innerHTML = src.is_youtube ? youtube(from, to, play) : ""; return; }
+  let v = $("video", box);
+  if (!v) {
+    box.innerHTML = `<video controls preload="metadata" src="/api/projects/${state.current}/media"></video>`;
+    v = $("video", box);
+    v.addEventListener("timeupdate", () => { if (v.currentTime >= +v.dataset.to) { v.pause(); v.dataset.to = Infinity; } });
+  }
+  v.dataset.to = to;
+  v.currentTime = from;
+  if (play) v.play().catch(() => { /* the browser can't play this file type */ });
+}
+
+function drawTrim() {
+  const t = state.trim;
+  const len = clipLen(t);
+  $("#trimLen").textContent = `${len.toFixed(1)} s`;
+  if (t.parts) {
+    $("#trimBody").innerHTML = t.parts.map(([a, b], i) => `<div class="shot"><b>${i + 1}</b><span>${fmt(a)} – ${fmt(b)}</span>
+      <span class="muted">${(b - a).toFixed(1)} s</span><span class="spacer"></span>
+      <button class="btn small ghost" data-play="${i}">Play</button>
+      ${i ? `<button class="btn small ghost" data-top="${i}">Put first</button>` : ""}
+      ${t.parts.length > 1 ? `<button class="btn small ghost danger" data-drop="${i}">Remove</button>` : ""}</div>`).join("");
+    $$("[data-play]").forEach((b) => b.onclick = () => playPiece(...t.parts[b.dataset.play]));
+    $$("[data-top]").forEach((b) => b.onclick = () => { t.parts.unshift(...t.parts.splice(b.dataset.top, 1)); drawTrim(); });
+    $$("[data-drop]").forEach((b) => b.onclick = () => { t.parts.splice(b.dataset.drop, 1); drawTrim(); });
+    return;
+  }
+  const edge = (k, name) => `<div class="edge ${t.pick === k ? "on" : ""}" data-edge="${k}">
+    <div class="row" style="margin:0"><b>${name}</b><span class="spacer"></span><button class="btn small" data-hear="${k}">▶ Listen</button></div>
+    <div class="row">${[-0.5, -0.1].map((d) => `<button class="btn" data-move="${k}" data-by="${d}" title="${d} s">${d}</button>`).join("")}
+      <input type="number" step="0.1" min="0" value="${t[k].toFixed(2)}" data-time="${k}" aria-label="${name} in seconds">
+      ${[0.1, 0.5].map((d) => `<button class="btn" data-move="${k}" data-by="${d}" title="+${d} s">+${d}</button>`).join("")}</div></div>`;
+  $("#trimEdges").innerHTML = edge("start", "Start") + edge("end", "End");
+  const max = state.project.source.duration || 1e9;
+  const set = (k, v) => { if (isFinite(v)) t[k] = Math.max(0, Math.min(max, +v.toFixed(2))); drawTrim(); };
+  $$("[data-edge]").forEach((b) => b.onclick = () => { t.pick = b.dataset.edge; drawTrim(); });
+  $$("[data-move]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); set(b.dataset.move, t[b.dataset.move] + +b.dataset.by); });
+  $$("[data-time]").forEach((b) => { b.onclick = (e) => e.stopPropagation(); b.onchange = () => set(b.dataset.time, +b.value); });
+  $$("[data-hear]").forEach((b) => b.onclick = (e) => {
+    e.stopPropagation();
+    if (b.dataset.hear === "start") playPiece(t.start, Math.min(t.end, t.start + 4)); else playPiece(Math.max(t.start, t.end - 4), t.end);
+  });
+
+  const body = $("#trimBody");
+  if (!t.words.length) { body.innerHTML = `<div class="empty">No words here. Use the buttons to move the start and end.</div>`; return; }
+  const inside = t.words.map((w) => { const mid = (w.from + w.to) / 2; return mid > t.start && mid < t.end; });
+  const first = inside.indexOf(true), last = inside.lastIndexOf(true), top = body.scrollTop;
+  body.innerHTML = t.words.map((w, i) => `<button data-w="${i}" class="${inside[i] ? "in" : ""}${i === first ? " first" : ""}${i === last ? " last" : ""}">${esc(w.w)}</button>${w.pause ? `<span class="gap" title="Pause">|</span>` : " "}`).join("");
+  body.scrollTop = top;
+  $$("[data-w]", body).forEach((b) => b.onclick = () => {
+    const w = t.words[b.dataset.w];
+    if (t.pick === "start") {
+      const keep = t.end - t.start;
+      t.start = w.from;
+      if (t.end - t.start < 1) t.end = Math.min(max, t.start + keep);
+      t.pick = "end";
+    } else if (w.to - t.start < 1) { toast("The last word must come after the first one.", true); return; }
+    else t.end = w.to;
+    drawTrim();
+  });
+}
+
+async function saveTrim() {
+  const t = state.trim, c = t.clip;
+  if (!t.parts && t.end - t.start < 1) { toast("The end must be after the start.", true); return; }
+  try {
+    const got = await api(`/api/projects/${state.current}/clips/${c.id}`, { method: "PATCH", body: t.parts ? { parts: t.parts } : { start: t.start, end: t.end } });
+    for (const k of Object.keys(c)) if (!(k in got)) delete c[k];
+    Object.assign(c, got);
+    $("#dlgTrim").close();
+    redrawClip(c);
+    toast(c.render ? "Saved. Export again to use the new cut." : "Saved");
+  } catch (e) { toast(e.message, true); }
 }
 
 async function renderClips(ids) {
@@ -486,8 +635,7 @@ async function getIdeas(c, btn) {
   btn.disabled = true; btn.textContent = "💡 Thinking…";
   try {
     c.ideas = await api(`/api/projects/${state.current}/clips/${c.id}/ideas`, { method: "POST" });
-    const el = document.querySelector(`[data-clip="${c.id}"]`);
-    el.outerHTML = clipCard(c); bindClip(c);
+    redrawClip(c);
   } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "💡 Ideas"; }
 }
 
@@ -513,9 +661,42 @@ async function getPost(c, btn) {
   btn.disabled = true; btn.textContent = "📝 Writing…";
   try {
     c.post = await api(`/api/projects/${state.current}/clips/${c.id}/post`, { method: "POST" });
-    const el = document.querySelector(`[data-clip="${c.id}"]`);
-    if (el) { el.outerHTML = clipCard(c); bindClip(c); }
+    redrawClip(c);
   } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "📝 Post text"; }
+}
+
+const splitPages = (v) => String(v || "").split("|").filter(Boolean);
+const sentPages = (c) => Object.keys(c.facebook?.sent || {});
+
+async function loadPages() {
+  const before = state.fbPages.join("|");
+  try { state.fbPages = (await api("/api/facebook/pages")).pages; } catch { state.fbPages = []; }
+  if (state.fbPages.join("|") !== before) renderNewOptions();
+}
+
+async function openFacebook(c) {
+  await loadPages();
+  if (!state.fbPages.length) { toast("No Facebook Pages found. Choose PostGenie's main folder in ⚙ Settings.", true); return; }
+  const chosen = splitPages(state.project.options.facebook_pages), sent = sentPages(c);
+  state.fbClip = c;
+  $("#fbPages").innerHTML = state.fbPages.map((p) => `<label class="check"><input type="checkbox" value="${esc(p)}"
+    ${chosen.includes(p) && !sent.includes(p) ? "checked" : ""}> ${esc(p)}${sent.includes(p) ? " (already sent, tick to send again)" : ""}</label>`).join("");
+  $("#dlgFacebook").showModal();
+}
+
+async function sendToFacebook() {
+  const c = state.fbClip, btn = $("#btnFbSend");
+  const pages = $$("#fbPages input:checked").map((x) => x.value);
+  if (!pages.length) { toast("Tick at least one Page.", true); return; }
+  btn.disabled = true;
+  try {
+    const again = pages.some((p) => sentPages(c).includes(p));
+    c.facebook = await api(`/api/projects/${state.current}/clips/${c.id}/facebook`, { method: "POST", body: { pages, again } });
+    $("#dlgFacebook").close();
+    redrawClip(c);
+    if (c.facebook.error) toast("Not sent to " + c.facebook.error, true); else toast(`Sent to ${pages.length} Page${pages.length > 1 ? "s" : ""} ✔`);
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
 }
 
 async function quickPreview(c) {
@@ -592,8 +773,9 @@ async function deleteProject() {
 }
 
 /* ---------------------------------------------------------------- settings tab */
-const GROUP_NOTES = { "Find clips": "Re-analyse to apply", Captions: "applies on export", "Top text": "applies on export",
-  Framing: "applies on export", Output: "applies on export", "Reels boost": "applies on export" };
+const GROUP_NOTES = { "Find clips": "press Find clips again to apply", Captions: "applies on export", "Top text": "applies on export",
+  Framing: "applies on export", Output: "applies on export", "Reels boost": "applies on export",
+  Facebook: "posts publicly through PostGenie" };
 
 function renderSettingsTab() {
   const o = state.project.options;
@@ -602,14 +784,14 @@ function renderSettingsTab() {
     <div class="setwrap">
       <div>
         <div class="setgrid">${groups.map((g) => `
-          <section class="card"><h3>${esc(g)} <small>· ${esc(GROUP_NOTES[g] || "")}</small></h3>
+          <section class="card"><h3>${esc(g)} <small>${esc(GROUP_NOTES[g] || "")}</small></h3>
             ${g === "Find clips" ? fieldHtml(state.specs.language, o.language) + lengthHtml(o) + groupHtml(g, o, ["language", "min_len", "max_len"])
               : groupHtml(g, o)}
           </section>`).join("")}
         </div>
         <div class="setactions">
-          <button class="btn primary" id="btnReels" title="Dead-air cuts, cold open, zooms, key words, progress bar, 15-35 s clips">🎬 Apply Reels settings</button>
-          <button class="btn" id="btnMakeDefault" title="New projects start with these settings">★ Use as default for new projects</button>
+          <button class="btn primary" id="btnReels" title="Dead-air cuts, cold open, zooms, key words, progress bar, 15-35 s clips">Apply Reels settings</button>
+          <button class="btn" id="btnMakeDefault" title="New projects start with these settings">Use for new projects</button>
           <button class="btn ghost" id="btnResetOpts">Reset to defaults</button>
           <span class="saved" id="savedTick">Saved ✓</span>
         </div>
@@ -632,7 +814,7 @@ function renderSettingsTab() {
   $("#btnMakeDefault").onclick = () => { saveDefaults(state.project.options); renderNewOptions(); toast("New projects will use these settings"); };
   $("#btnReels").onclick = async () => {
     Object.assign(pendingOpts, state.reelsPreset); await saveOptions(); renderProject();
-    toast("Reels settings applied. Re-export clips to see them (clip length needs Re-analyse).");
+    toast("Reels settings applied. Re-export clips to see them (for the clip length, press Find clips again).");
   };
   $("#btnResetOpts").onclick = async () => {
     if (!confirm("Reset all of this project's settings to the defaults?")) return;
@@ -808,6 +990,7 @@ async function storeSettings() {
   const f = $("#formSettings");
   for (const k of ["groq_api_key", "gemini_api_key", "openai_api_key"]) if (f.elements[k]) f.elements[k].value = s[k] ?? "";
   refreshStatus();
+  await loadPages();
 }
 
 async function saveSettings() {
@@ -815,6 +998,7 @@ async function saveSettings() {
     await storeSettings();
     toast("Settings saved");
     $("#dlgSettings").close();
+    if (state.project) renderProject();  // the Page list may have changed
   } catch (e) { showSettingsError(e.message); }
 }
 

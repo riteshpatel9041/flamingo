@@ -42,6 +42,10 @@ class TranscriptionError(RuntimeError):
     pass
 
 
+class NoSpeechError(TranscriptionError):
+    pass
+
+
 def cache_key(source_id: str, language: str, engine_hint: str) -> str:
     return hashlib.sha1(f"{source_id}|{language}|{engine_hint}".encode()).hexdigest()[:16]
 
@@ -75,7 +79,7 @@ def transcribe(audio_src: str, source_id: str, language: str, workdir: Path, pro
     for seg in result.get("segments", []):
         seg["text"] = seg["text"].replace("�", "")
     if not result["words"]:
-        raise TranscriptionError("No speech was found in this video.")
+        raise NoSpeechError("No speech was found in this video.")
     if language == "auto" and result.get("language") in (None, "", "hi", "hindi") and devanagari_ratio(result["words"]) > 0.2:
         result["language"] = "hi"
     cached.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")

@@ -43,6 +43,8 @@ DEFAULT_SETTINGS: dict = {
     "local_whisper_device": "auto",   # auto | cuda | cpu
     # Rendering
     "use_nvenc": True,
+    # PostGenie's main folder, with one folder per Facebook Page ("" = not used)
+    "facebook_folder": "",
 }
 
 SECRET_KEYS = {"groq_api_key", "gemini_api_key", "openai_api_key"}
@@ -85,6 +87,9 @@ def save_settings(update: dict) -> dict:
                 value = value.strip().strip('"').strip()
                 if key in SECRET_KEYS and value:
                     _check_key(key, value)
+                if key == "facebook_folder" and value and value != current[key] and not (
+                        Path(value).is_absolute() and Path(value).is_dir()):
+                    raise SettingsError("The Facebook folder was not found. Paste its full path.")
             current[key] = value
         SETTINGS_FILE.write_text(json.dumps(current, indent=2), encoding="utf-8")
         return current

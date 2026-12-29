@@ -234,7 +234,7 @@ def make_cover(*, video_src: str, headers: dict | None, at: float, face: dict | 
                plan: dict, clip_t: float, out_w: int, out_h: int, title: str, emphasis: str, colour: str,
                workdir: Path, out_path: Path) -> Path | None:
     """Render the cover JPG. `at`: absolute source time; `clip_t`: the same moment relative to the clip."""
-    from app.render import ensure_fonts, layout_chain
+    from app.render import TONEMAP, ensure_fonts, layout_chain
     ensure_fonts(workdir)
     ass = title_ass(title, emphasis, colour, workdir / "cover.ass") if title.strip() else None
     look = "eq=contrast=1.08:saturation=1.25:brightness=0.01,unsharp=5:5:0.5,vignette=PI/6"
@@ -242,7 +242,7 @@ def make_cover(*, video_src: str, headers: dict | None, at: float, face: dict | 
     text += ",scale=out_range=pc,format=yuvj420p"  # JPEG wants full-range colour
     if face:
         cw, ch, x, y = face_crop(face, src_w, src_h)
-        graph = f"[0:v]crop={cw}:{ch}:{x}:{y},scale={out_w}:{out_h}:flags=lanczos,setsar=1,{look}{text}[c]"
+        graph = f"[0:v]crop={cw}:{ch}:{x}:{y},scale={out_w}:{out_h}:flags=lanczos,{TONEMAP if plan.get('hdr') else ''}setsar=1,{look}{text}[c]"
     else:  # no face: the clip's own framing at that moment
         graph = layout_chain(plan, "0:v", "lay", out_w, out_h, shift=clip_t) + f";[lay]{look}{text}[c]"
     cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *input_args(video_src, headers),

@@ -5,8 +5,8 @@ cleans anything coming from the browser or an old project file, so every knob is
 and always valid.
 
 `stage` says when a setting takes effect:
-  "analyse" -> used when finding clips (change it, then Re-analyse)
-  "export"  -> used when rendering (change it, then Export again; no re-analysis needed)
+  "analyse" -> used when finding clips (change it, then press Find clips again)
+  "export"  -> used when rendering (change it, then Export again; no new search needed)
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ SCRIPTS = {"auto": "Auto (match speech)", "devanagari": "Hindi (Devanagari)", "r
            "english": "English translation"}
 STYLE_LABELS = {"karaoke": "Bold, active word highlighted", "boxed": "White text on dark box",
                 "clean": "Simple white text", "neon": "Bold, active word green (legacy)"}
+MODES = {"auto": "Auto", "talk": "What is said", "action": "What is seen (machines, sport, no talking)"}
 LAYOUTS = {"auto": "Auto (face track / blur)", "face": "Always face track", "center": "Center crop",
            "blur": "Full frame + blur"}
 
@@ -31,6 +32,8 @@ OPTION_SCHEMA: list[dict] = [
     # ---- finding clips
     {"key": "language", "group": "Find clips", "stage": "analyse", "type": "select", "label": "Spoken language",
      "options": LANGUAGES, "default": "auto"},
+    {"key": "mode", "group": "Find clips", "stage": "analyse", "type": "select", "label": "Pick clips by",
+     "options": MODES, "default": "auto"},
     {"key": "min_len", "group": "Find clips", "stage": "analyse", "type": "number", "label": "Shortest clip",
      "min": 5, "max": 175, "step": 1, "unit": "s", "default": 15},
     {"key": "max_len", "group": "Find clips", "stage": "analyse", "type": "number", "label": "Longest clip",
@@ -39,6 +42,8 @@ OPTION_SCHEMA: list[dict] = [
      "min": 1, "max": 30, "step": 1, "default": 6},
     {"key": "focus", "group": "Find clips", "stage": "analyse", "type": "text", "label": "Look for (optional)",
      "placeholder": "e.g. funny moments, money tips, travel fails", "max_len": 200, "default": ""},
+    {"key": "ai_look", "group": "Find clips", "stage": "analyse", "type": "toggle",
+     "label": "Videos without talking: let the AI look at still pictures (sent to Gemini or Groq)", "default": True},
     # ---- captions
     {"key": "captions", "group": "Captions", "stage": "export", "type": "toggle", "label": "Burn in captions",
      "default": True},
@@ -115,6 +120,13 @@ OPTION_SCHEMA: list[dict] = [
      "default": "balanced"},
     {"key": "loudnorm", "group": "Output", "stage": "export", "type": "toggle",
      "label": "Even out loudness (-14 LUFS)", "default": True},
+    {"key": "auto_export", "group": "Output", "stage": "export", "type": "toggle",
+     "label": "Export every clip as soon as a new video is analysed", "default": False},
+    # ---- posting
+    {"key": "auto_facebook", "group": "Facebook", "stage": "export", "type": "toggle",
+     "label": "Post automatically: send every exported clip to the Pages ticked below", "default": False},
+    {"key": "facebook_pages", "group": "Facebook", "stage": "export", "type": "pages", "label": "Pages for this project",
+     "default": ""},  # Page folder names joined with "|", which Windows never allows in a name
 ]
 
 # One click in a project's Settings tab: the catchy Reels look (these are also the defaults for new projects).
@@ -160,6 +172,8 @@ def normalise(raw: dict | None) -> dict:
                 value = str(value) if _HEX.match(str(value)) else spec["default"]
             elif kind == "text":
                 value = re.sub(r"\s+", " ", str(value)).strip()[: spec["max_len"]]
+            elif kind == "pages":
+                value = "|".join(dict.fromkeys(p.strip() for p in str(value or "").split("|") if p.strip()))
         except (TypeError, ValueError):
             value = spec["default"]
         out[key] = value

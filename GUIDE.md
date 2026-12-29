@@ -70,18 +70,22 @@ Use your own keys and don't share them. They stay on your PC, in `storage\settin
 ## 6. Make your first clip
 
 1. **Choose a video.** Paste a YouTube link, or click 📁 to pick a file. Only use videos you own or have permission to use.
-2. **Choose the basics** on the left: spoken language, clip length and number of clips.
-3. Click **✨ Find clips** and wait. Clips appear with a score; higher means a stronger moment.
+2. **Choose the basics** on the left: clip length and number of clips. Leave *Pick clips by* on **Auto**; it also handles
+   videos where nobody talks, such as machines at work. The rest is under **More options**.
+3. Click **Find clips** and wait. Clips appear with a score; higher means a stronger moment.
 4. **Adjust a clip** if you like:
-   - change the title, hook (the text at the top), start or end;
+   - change the title or the text at the top;
+   - **Trim** sets the start and end: click the first word, then the last. Clips without talking have **Shots** instead,
+     where you can remove a shot or put another one first;
+   - open **More** for these:
    - **📝 Post text** writes a YouTube title, caption and hashtags to copy (needs a key);
    - **💡 Ideas** suggests hooks and cover titles (needs a key);
    - **✎ Captions** lets you fix any wrong words.
-5. Click **⚡ Preview** to check a quick, low-quality version.
+5. Click **Preview** to check a quick, low-quality version.
 6. Click **Export** for the final 1080×1920 video.
-7. Click **📂 Open exports** to see the MP4, its cover picture and the post text, ready for Reels or Shorts.
+7. Click **Open exports** to see the MP4, its cover picture and the post text, ready for Reels or Shorts.
 
-Caption style, colours, framing and music are in the project's own **⚙ Settings** tab. **★ Use as default for new
+Caption style, colours, framing and music are in the project's own **Settings** tab. **Use for new
 projects** keeps your choices. The [README](README.md#settings-you-can-change) explains every setting.
 
 ## Updating to a new version
@@ -106,7 +110,7 @@ Python, FFmpeg and Node.js can be removed in Windows **Settings → Apps**.
 | The page doesn't open | Check that the black window is still open, then go to <http://127.0.0.1:8000> |
 | Another program uses port 8000 | In PowerShell, inside the Flamingo folder, run `$env:FLAMINGO_PORT="8010"; .\run.bat` |
 | Transcribing is very slow | Add a free Groq key (step 5) |
-| No clips found | Widen the clip length in the project's **⚙ Settings**, then click **↻ Re-analyse** |
+| No clips found | Widen the clip length in the project's **Settings**, then click **Find clips again** |
 
 More fixes are in the [README](README.md#troubleshooting). Still stuck? [Open an issue](https://github.com/riteshpatel9041/flamingo/issues)
 with the error text, but remove your keys and private file paths first.
