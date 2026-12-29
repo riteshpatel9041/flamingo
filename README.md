@@ -66,7 +66,7 @@ With **Pick clips by: Auto**, Flamingo notices when nobody speaks (or there is n
   sent to Gemini or Groq. To keep them on your PC, turn off *let the AI look at still pictures* under **More options**;
   motion and sound then decide, which works less well;
 - each clip joins the best shots from one part of the video, strongest first, with the original sound, the full frame
-  over a blurred background, no zooms and no captions.
+  over a blurred background, no zooms and no captions. One long unbroken take is played through instead of being cut up.
 
 Press **Shots** on a clip to play, remove or reorder them. If a video has a voice-over but you want its pictures, choose
 *What is seen*.

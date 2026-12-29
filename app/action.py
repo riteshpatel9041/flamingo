@@ -102,7 +102,7 @@ def pieces(seen: dict, db: np.ndarray, duration: float) -> list[dict]:
                 if best is None or v > best[0]:
                     best = (v, t)
             t = best[1]
-            cand.append({"a": round(float(t), 2), "b": round(float(t + length), 2)})
+            cand.append({"a": round(float(t), 2), "b": round(float(t + length), 2), "shot": (round(a, 2), round(b, 2))})
     if not cand:
         return []
 
@@ -229,15 +229,37 @@ def pick_reels(cand: list[dict], *, min_len: float, max_len: float, max_clips: i
             length += cut
         if length < min(min_len, have) * 0.7:
             continue
-        chosen.sort(key=lambda c: c["a"])
         opener = max(chosen, key=lambda c: c["score"])
-        chosen.remove(opener)
-        parts = [opener, *chosen]
-        mean = sum(c["score"] * (c["b"] - c["a"]) for c in parts) / length
+        mean = sum(c["score"] * (c["b"] - c["a"]) for c in chosen) / length
+        parts = _whole_shots(chosen, opener, target, max_len)
+        length = sum(c["b"] - c["a"] for c in parts)
         out.append({"parts": [[c["a"], c["b"]] for c in parts], "length": round(length, 2),
                     "sees": [c["sees"] for c in parts if c.get("sees")],
                     "score": int(max(1, min(99, round(100 * (mean if "ai" in opener else 0.25 + 0.9 * mean)))))})
     return sorted(out, key=lambda c: c["score"], reverse=True)
+
+
+def _whole_shots(chosen: list[dict], opener: dict, target: float, max_len: float) -> list[dict]:
+    """The chosen shots in playing order: the opener, then the rest as they come in the video. Jumping around inside
+    one long take of the original only looks like a fault, so pieces of the same take are played through instead."""
+    if len({c.get("shot") for c in chosen}) == 1 and opener.get("shot") and len(chosen) > 1:
+        lo, hi = opener["shot"]                          # one single take: its best stretch, uncut
+        length = min(hi - lo, max(target, sum(c["b"] - c["a"] for c in chosen)), max_len)
+
+        def worth(t: float) -> float:
+            return sum(c["score"] * max(0.0, min(c["b"], t + length) - max(c["a"], t)) for c in chosen)
+        best = max(np.arange(lo, hi - length + 0.01, 0.5), key=worth)
+        seen = [c["sees"] for c in chosen if c.get("sees")]
+        return [{**opener, "a": round(float(best), 2), "b": round(float(best + length), 2), "sees": "; ".join(dict.fromkeys(seen))}]
+    rest = sorted((c for c in chosen if c is not opener), key=lambda c: c["a"])
+    out, room = [dict(opener)], max_len - sum(c["b"] - c["a"] for c in chosen)
+    for c in rest:
+        last, gap = out[-1], c["a"] - out[-1]["b"]
+        if c.get("shot") and c["shot"] == last.get("shot") and 0 <= gap <= min(2.0, room):
+            last["b"], room = c["b"], room - gap
+        else:
+            out.append(dict(c))
+    return out
 
 
 def as_clips(reels: list[dict], title: str, by: str = "") -> list[dict]:

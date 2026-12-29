@@ -294,26 +294,31 @@ def refine(cands: list[dict], words: list[dict], pauses: list[float], reactions:
             queue.append(left)
 
 
-_REACH = 9.0      # look this many seconds to both sides of a cut for a better one
+_REACH = 12.0     # look this many seconds to both sides of a cut for a better one
 
 
 def _stops(words: list[dict], pauses: list[float], reactions: list[float], i: int) -> bool:
     """Could a sentence end after word `i`? A pause alone is not enough in Hindi: in noisy videos short ones turn up in
     the middle of phrases, while a finished sentence nearly always ends on its verb."""
     word = _bare(words[i]["w"])
-    if reactions[i] > 0 or words[i]["w"].rstrip().endswith((".", "!", "?", "।")):
+    follows = words[i + 1]["w"] if i + 1 < len(words) else ""
+    if reactions[i] > 0:
         return True
-    after = _bare(words[i + 1]["w"]) if i + 1 < len(words) else ""
+    if words[i]["w"].rstrip().endswith((".", "!", "?", "।")):
+        return not re.match(r"[a-z]", follows)            # "Pooping. is like ...": a slip of the recogniser
+    after = _bare(follows)
     if word in _DANGLING or word in _CONTINUES or after in _CONTINUES or after in _THEN:
         return False
     if any(has_hindi_script(w["w"]) for w in words[max(0, i - 6):i + 7]):
         if after in _FINISHED or words[i]["w"].endswith(","):  # "aa rahi | hai"
             return False
+        if any(_bare(w["w"]) in _OPENS for w in words[max(0, i - 4):i]):  # "jo moisture hai | (woh ...)"
+            return False
         return word in _FINISHED or pauses[i] >= 0.9
     return pauses[i] >= 0.25
 
 
-def _choices(words: list[dict], pauses: list[float], reactions: list[float], at: int, end: bool, most: int = 6) -> list[int]:
+def _choices(words: list[dict], pauses: list[float], reactions: list[float], at: int, end: bool, most: int = 8) -> list[int]:
     """Places near word `at` where a clip could start (or, with `end`, stop), in order. `at` itself is one of them if
     a sentence can begin or end there, or if there is nothing better around."""
     t, near = words[at]["s"], []
@@ -321,6 +326,8 @@ def _choices(words: list[dict], pauses: list[float], reactions: list[float], at:
         if abs(words[i]["s"] - t) <= _REACH and (
                 _stops(words, pauses, reactions, i) if end else i == 0 or _stops(words, pauses, reactions, i - 1)):
             near.append(i)
+    if end:  # a question wants its answer (or the laugh it gets)
+        near = [i for i in near if reactions[i] or not words[i]["w"].endswith("?")] or near
     return sorted(sorted(near, key=lambda i: abs(words[i]["s"] - t))[:most]) or [at]
 
 
@@ -333,30 +340,27 @@ def check_cuts(cands: list[dict], words: list[dict], pauses: list[float], reacti
 
     def length(a: int, b: int) -> float:
         return listen.word_end(words[b]) - words[a]["s"]
-    options, blocks = {}, []
+    options, batches = {}, [[]]
     for n, c in enumerate(cands):
         a, b = c["w0"], c["w1"]
         starts = [i for i in _choices(words, pauses, reactions, a, False) if i < b]
-        ends = [i for i in _choices(words, pauses, reactions, b, True) if i > a]
+        ends = [i for i in _choices(words, pauses, reactions, b, True, 10) if i > a]
         options[n] = (starts, ends)
-        blocks.append(
+        block = (
             f"CLIP {n}: {c.get('title') or '-'}\n"
             + "\n".join(f"  S{k}: (before: {text(i - 7, i)}) >>> {text(i, i + 13)}" for k, i in enumerate(starts)) + "\n"
-            + "\n".join(f"  E{k}: {text(max(a, i - 15), i + 1)} <<< (after: {text(i + 1, i + 9)})" for k, i in enumerate(ends)))
-    prompt = (
-        "\n\n".join(blocks) + "\n\nFor each clip choose one start (S) and one end (E). '>>>' is where the clip would "
-        "start, '<<<' where it would stop; the words in brackets are left out.\n"
-        "- start: the first words begin a new sentence and make sense to someone who heard nothing before.\n"
-        "- end: the last sentence is finished and the point, answer or joke has landed. If the words after it still "
-        "belong to that sentence or finish the thought, choose a later end. If a new topic has begun, an earlier one.\n"
-        f"A clip lasts {int(lo)}-{int(hi)} seconds.\n"
-        'Return {"clips": [{"clip": int, "start": int, "end": int}]} with the S and E numbers, for all clips.')
-    try:
-        reply, _ = llm.ask_json(_EDITOR, prompt, max_tokens=3000, temperature=0.1, patience=70)
-    except llm.LLMError as exc:
-        log.warning("The last check of the cuts was skipped: %s", exc)
-        return
-    for it in llm.rows(reply, "clips"):
+            + "\n".join(f"  E{k}: {text(max(a, i - 15), i + 1)} <<< (after: {text(i + 1, i + 26)})" for k, i in enumerate(ends)))
+        if batches[-1] and sum(map(len, batches[-1])) + len(block) > _EDITOR_CHARS:
+            batches.append([])
+        batches[-1].append(block)
+    rows: list[dict] = []
+    for blocks in filter(None, batches):
+        try:
+            reply, _ = llm.ask_json(_EDITOR, _cut_question(blocks, lo, hi), max_tokens=4000, temperature=0.1, patience=70)
+            rows += llm.rows(reply, "clips")
+        except llm.LLMError as exc:
+            log.warning("The last check was skipped for %d clips: %s", len(blocks), exc)
+    for it in rows:
         try:
             n, s, e = (int(re.sub(r"\D", "", str(it[k]))) for k in ("clip", "start", "end"))
             first, last = options[n][0][s], options[n][1][e]
@@ -369,10 +373,26 @@ def check_cuts(cands: list[dict], words: list[dict], pauses: list[float], reacti
                 break
 
 
+def _cut_question(blocks: list[str], lo: float, hi: float) -> str:
+    return (
+        "\n\n".join(blocks) + "\n\nFor each clip choose one start (S) and one end (E). '>>>' is where the clip would "
+        "start, '<<<' where it would stop; the words in brackets are left out.\n"
+        "- start: the first words begin a new sentence and make sense to someone who heard nothing before.\n"
+        "- end: read the last sentence before '<<<' and the words after it. The point, answer or joke has landed, and "
+        "what follows is something new. Never end on a sentence that opens a new point which is only explained "
+        "afterwards: the next item of a list (\"third, ...\"), an example (\"for example, suppose ...\"), a question, or "
+        "a new problem (\"but the difficulty is ...\"). Then end before that sentence, or after its explanation.\n"
+        f"A clip lasts {int(lo)}-{int(hi)} seconds.\n"
+        'Return {"clips": [{"clip": int, "start": int, "last_sentence": str (in English: what it says), "next": str '
+        '(in English: what the words after it are about), "end": int}]} with the S and E numbers, for all clips.')
+
+
 # Words that carry on the sentence before them, and "then" after an "if" or "when"
 _CONTINUES = set("""कि की के का को से में ने पर तक वाला वाले वाली ki ke ka ko se mein ne tak wala wale wali that which who
 کہ کی کے کا کو سے میں نے پر تک والا والے والی""".split())
-_THEN = set("तो ना to toh na تو نا".split())
+_THEN = set("तो ना क्योंकि to toh na kyunki because تو نا کیونکہ".split())
+# These open a clause that needs a second half: "what ...", "when ...", "if ..."
+_OPENS = set("जो जब अगर जैसे jo jab agar jaise جو جب اگر جیسے".split())
 # Verbs a Hindi sentence ends on. "हो" and "दो" (also "two") are too often in the middle of one.
 _FINISHED = (VERB_END - {"हो", "दो", "ho"}) | set("ہے ہیں تھا تھی تھے ہوں گیا گئی گئے گا گی دیا دی لیا لی رہا رہی رہے چاہیے".split())
 # Words that promise more: a clip must not end on them.

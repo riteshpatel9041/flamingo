@@ -1113,3 +1113,50 @@ def test_cropped_web_videos_are_read_from_a_bigger_stream(monkeypatch):
         raise youtube.YouTubeError("no")
     monkeypatch.setattr(youtube, "stream_urls", refuse)
     assert projects._other_stream({"url": "u"}, "sharp", "small", None, 1920, 1080, plan) == ("small", None, plan)
+
+
+def test_clips_do_not_end_on_half_a_thought():
+    from app.highlights import _choices, _stops
+    text = "फिर जो पानी है वह बचा रहेगा थर्ड पंछी जाता है क्योंकि बीज गिरता है फॉर्थ धूप".split()
+    words = [W(t, i * .4, i * .4 + .4) for i, t in enumerate(text)]
+    none = [0.0] * len(words)
+    ends = [text[i - 1] + " " + text[i] for i in range(1, len(words)) if _stops(words, none, none, i)]
+    assert ends == ["गिरता है"]                       # not "जो पानी है |" and not "जाता है | क्योंकि"
+    text = "We talk. It is like. a dream. Why does it work? Because roots grow. Next topic".split()
+    words = [W(t, i * .4, i * .4 + .4) for i, t in enumerate(text)]
+    none = [0.0] * len(words)
+    assert [text[i] for i in _choices(words, none, none, 9, True)] == ["talk.", "dream.", "grow."]
+
+
+def test_long_checks_are_asked_in_batches(monkeypatch):
+    from app import highlights, llm
+    words = [W(f"word{i}{'.' if i % 9 == 8 else ''}".capitalize(), i * .5, i * .5 + .45) for i in range(900)]
+    none, sizes = [0.0] * 900, []
+
+    def fake(system, prompt, **k):
+        sizes.append(len(prompt))
+        if len(sizes) == 1:
+            raise llm.LLMError("busy")                 # one batch failing must not cost the others
+        return {"clips": [{"clip": int(n), "start": 0, "end": 0} for n in re.findall(r"CLIP (\d+):", prompt)]}, "groq"
+    monkeypatch.setattr(llm, "ask_json", fake)
+    cands = [{"w0": 100 * i + 40, "w1": 100 * i + 90, "title": "t"} for i in range(8)]
+    before = [dict(c) for c in cands]
+    highlights.check_cuts(cands, words, none, none, 10, 60)
+    assert len(sizes) > 1 and max(sizes) < 14_000
+    assert cands[0] == before[0] and cands[-1] != before[-1]
+
+
+def test_one_long_take_is_played_through_not_chopped_up():
+    from app.action import pick_reels
+    hist = np.ones(64) / 64
+    take = [{"a": 10.0 * i + 1, "b": 10.0 * i + 9, "score": s, "hist": hist, "shot": (0.0, 80.0)}
+            for i, s in enumerate((.3, .4, .5, .9, .8, .7, .3, .2))]
+    reel = pick_reels(take, min_len=20, max_len=40, max_clips=1, duration=80)[0]
+    (a, b), = reel["parts"]
+    assert 20 <= b - a <= 40 and a <= 31 and b >= 49 and reel["length"] == round(b - a, 2)
+    # several takes: neighbours from the same take are joined, real cuts stay
+    shots = [{"a": 0.0, "b": 8.0, "score": .5, "hist": hist, "shot": (0.0, 17.0)},
+             {"a": 8.4, "b": 16.4, "score": .5, "hist": hist, "shot": (0.0, 17.0)},
+             {"a": 20.0, "b": 28.0, "score": .9, "hist": hist, "shot": (19.7, 28.2)}]
+    reel = pick_reels(shots, min_len=20, max_len=40, max_clips=1, duration=60)[0]
+    assert reel["parts"] == [[20.0, 28.0], [0.0, 16.4]]
