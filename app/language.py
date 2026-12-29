@@ -77,28 +77,73 @@ def _strip_punct(t: str) -> str:
 
 # --------------------------------------------------------------------------- sentences
 
-def build_sentences(words: list[dict], *, max_len: float = 20.0, pause: float = 0.9) -> list[dict]:
-    """Group words into sentences using punctuation, long pauses and a length cap."""
-    sentences: list[dict] = []
-    start = 0
-    for i, w in enumerate(words):
-        nxt = words[i + 1] if i + 1 < len(words) else None
-        dur = w["e"] - words[start]["s"]
-        end_here = (
-            nxt is None
-            or w["w"].rstrip("\"'”’)").endswith(SENTENCE_END)
-            or (nxt["s"] - w["e"] >= pause)
-            or dur >= max_len
-        )
-        if end_here:
-            chunk = words[start:i + 1]
-            sentences.append({
-                "i": len(sentences), "w0": start, "w1": i + 1,
-                "s": round(chunk[0]["s"], 2), "e": round(chunk[-1]["e"], 2),
-                "text": join_words(chunk),
-            })
-            start = i + 1
-    return sentences
+# Hindi and Hinglish sentences end on the verb; without full stops in the transcript this is the best written clue.
+VERB_END = set("""है हैं था थी थे हूँ हूं हो गया गयी गई गए गये होगा होगी होंगे चाहिए रहा रही रहे दिया दी लिया ली किया की करो करें
+दो लो जाए जाओ देखो सुनो सकते सकता सकती hai hain tha thi the hoon hun ho gaya gayi gaye hoga hogi chahiye raha rahi rahe diya liya
+kiya karo karein dekho suno sakte sakta sakti""".split())
+
+
+def build_sentences(words: list[dict], *, max_len: float = 14.0, pause: float = 0.45,
+                    pauses: list[float] | None = None, reactions: list[float] | None = None) -> list[dict]:
+    """Split the words into complete thoughts: at punctuation, at real pauses, and after a closing verb.
+
+    `pauses` / `reactions`: seconds of silence / of laughter or other loud sound after each word, measured from the
+    audio (see listen.py). Without them the gaps between word times are used."""
+    n = len(words)
+    if not n:
+        return []
+    if pauses is None:
+        pauses = [max(0.0, words[i + 1]["s"] - w["e"]) if i + 1 < n else 9.0 for i, w in enumerate(words)]
+    reactions = reactions or [0.0] * n
+
+    def bare(i: int) -> str:
+        return "".join(ch for ch in words[i]["w"] if ch.isalnum() or unicodedata.category(ch).startswith("M")).lower()
+
+    def full_stop(i: int) -> bool:
+        return words[i]["w"].rstrip("\"'”’)").endswith(SENTENCE_END)
+
+    def strength(i: int) -> float:  # how good a place this is to stop
+        return pauses[i] + 0.8 * reactions[i] + (0.35 if bare(i) in VERB_END else 0.0) + (2.0 if full_stop(i) else 0.0)
+    ends = [i for i in range(n) if i == n - 1 or full_stop(i) or pauses[i] >= pause or reactions[i]
+            or (pauses[i] >= 0.22 and bare(i) in VERB_END)]
+    # a word or two between hesitations isn't a thought: join it to the side with the shorter pause
+    spans, a = [], 0
+    for e in ends:
+        spans.append([a, e])
+        a = e + 1
+    k = 0
+    while len(spans) > 1 and k < len(spans):
+        a, e = spans[k]
+        if e - a >= 2 or words[e]["e"] - words[a]["s"] >= 1.6 or full_stop(e):
+            k += 1
+            continue
+        before = strength(spans[k - 1][1]) if k else 99.0
+        after = strength(e) if k + 1 < len(spans) else 99.0
+        if min(before, after) >= 1.2:  # stands alone between long silences
+            k += 1
+        elif before <= after:
+            spans[k - 1][1] = e
+            del spans[k]
+        else:
+            spans[k + 1][0] = a
+            del spans[k]
+    out: list[tuple[int, int]] = []
+
+    def divide(a: int, e: int) -> None:  # nobody stopped for long: use the best place there is
+        if words[e]["e"] - words[a]["s"] <= max_len or e - a < 5:
+            out.append((a, e))
+            return
+        mid = (words[a]["s"] + words[e]["e"]) / 2
+        half = (words[e]["e"] - words[a]["s"]) / 2
+        inner = [i for i in range(a + 2, e - 2)] or [(a + e) // 2]
+        best = max(inner, key=lambda i: strength(i) - 0.5 * abs(words[i]["e"] - mid) / half)
+        divide(a, best)
+        divide(best + 1, e)
+    for a, e in spans:
+        divide(a, e)
+    return [{"i": i, "w0": a, "w1": e + 1, "s": round(words[a]["s"], 2), "e": round(words[e]["e"], 2),
+             "text": join_words(words[a:e + 1]), "pause": round(min(pauses[e], 9.0), 2), "react": reactions[e]}
+            for i, (a, e) in enumerate(out)]
 
 
 def join_words(words: list[dict]) -> str:

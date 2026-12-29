@@ -1,6 +1,7 @@
 import json
 import re
 import numpy as np
+import pytest
 from pathlib import Path
 
 from app import highlights, llm
@@ -8,7 +9,7 @@ from app.captions import build_ass, lines_for_editing, lines_from_edits
 from app.language import (build_sentences, group_caption_lines, has_devanagari, merge_punctuation,
                           transliterate_devanagari)
 from app.reframe import crop_x_expr
-from app.render import video_filter
+from app.render import render, video_filter
 
 
 def W(text, s, e):
@@ -756,3 +757,359 @@ def test_stopping_a_program_also_stops_the_one_it_started(tmp_path):
     stop_process(proc, held)
     assert proc.poll() is not None and not held.exists() and time.time() - began < 10
     stop_process(proc, held)  # already gone: nothing to do
+
+
+def test_auto_facebook_sends_an_export_once(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app import options, projects
+    assert options.normalise({})["auto_facebook"] is False  # posting is always the user's choice
+    assert options.normalise({"facebook_pages": " A | B|A||"})["facebook_pages"] == "A|B"
+    src = tmp_path / "talk.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:d=3", "-f", "lavfi", "-i", "sine=d=3", "-shortest", str(src))
+    farm, dance = tmp_path / "root" / "Farm", tmp_path / "root" / "Dance"
+    farm.mkdir(parents=True)
+    settings = {**projects.load_settings(), "facebook_folder": str(tmp_path / "root")}
+    monkeypatch.setattr(projects, "load_settings", lambda: settings)
+    monkeypatch.setattr(projects.languages_ai.llm, "available", lambda: [])
+    base = {"captions": False, "top_text": "off", "layout": "blur", "cover": "off", "resolution": "720", "keyword_pop": False}
+    project = projects.create(str(src), base)
+    project["clips"] = [{"id": "c1", "start": 0, "end": 3, "title": "Tractor day", "hook": "", "text": "x"}]
+    projects.save(project)
+    ctx = SimpleNamespace(progress=lambda *a: None, check_cancel=lambda: None)
+    pid = project["id"]
+    fb = lambda: projects.load(pid)["clips"][0]["facebook"]
+    auto = {"auto_facebook": True, "facebook_pages": "Farm|Dance"}
+    projects.render_clip(ctx, pid, "c1", preview=True, overrides=auto)
+    projects.render_clip(ctx, pid, "c1")
+    assert list(farm.iterdir()) == []                       # off by default, and previews are never sent
+    projects.render_clip(ctx, pid, "c1", overrides={"auto_facebook": True})
+    assert "at least one Page" in fb()["error"]             # the export still succeeds
+    projects.render_clip(ctx, pid, "c1", overrides=auto)
+    assert list(fb()["sent"]) == ["Farm"] and "Dance" in fb()["error"]
+    dance.mkdir()
+    for _ in range(2):                                      # the missing Page catches up; nobody gets it twice
+        projects.render_clip(ctx, pid, "c1", overrides=auto)
+    assert len(list(farm.glob("*.mp4"))) == len(list(dance.glob("*.mp4"))) == 1 and fb()["error"] == ""
+    assert next(dance.glob("*.txt")).read_text(encoding="utf-8") == "Tractor day"
+
+
+# --------------------------------------------------------------------------- listening, exact cuts, wordless videos
+
+def test_quiet_places_and_cuts_land_in_silence():
+    import numpy as np
+    from app import listen
+    db = np.full(500, -20.0, np.float32)          # 10 s of voice ...
+    db[100:130] = db[300:340] = -60.0             # ... with silence at 2.0-2.6 s and 6.0-6.8 s
+    quiet = listen.quiet_places(db)
+    assert quiet == [(2.0, 2.6), (6.0, 6.8)]
+    assert 2.4 <= listen.snap_start(2.7, quiet) <= 2.6            # just before the voice starts again
+    assert 6.0 < listen.snap_end(6.1, quiet, 6.7) <= 6.4          # a little air after it stops
+    words = [W("a", 1.0, 2.6), W("b", 2.65, 3.0)]                 # the word's own end time has swallowed the pause
+    pauses, reactions = listen.gaps_after(words, db, quiet)
+    assert pauses[0] >= 0.5 and reactions[0] == 0.0
+
+
+def test_hindi_without_full_stops_is_split_at_real_pauses():
+    text = "मैं आज बाजार गया था वहां बहुत भीड़ थी फिर मैंने सब्जी खरीदी और घर आ गया".split()
+    words = [W(t, i * .4, i * .4 + .4) for i, t in enumerate(text)]   # no gaps between the word times at all
+    pauses = [0.0] * len(words)
+    pauses[4] = pauses[8] = 0.5
+    sents = build_sentences(words, pauses=pauses)
+    assert [s["text"].split()[-1] for s in sents] == ["था", "थी", "गया"]
+
+
+def test_editor_pass_trusts_quotes_over_numbers_and_never_ends_on_and(monkeypatch):
+    from app import highlights, llm
+    text = "so hello friends today I will tell you the one secret of farming that nobody ever told you and then we go".split()
+    words = [W(t, i * .5, i * .5 + .45) for i, t in enumerate(text)]
+    n = len(words)
+    reply = {"clips": [{"clip": "CLIP 0", "first_word": 1, "starts": "today I will tell", "last_word": 19,
+                        "ends": "nobody ever told you and", "hook": 9, "payoff": 8, "clear": 7, "feeling": 6}]}
+    monkeypatch.setattr(llm, "ask_json", lambda *a, **k: (reply, "gemini"))
+    cand = {"w0": 0, "w1": n - 1, "score": 50, "title": "x"}
+    highlights.refine([cand], words, [0.0] * n, [0.0] * n, 5, 12)
+    assert (text[cand["w0"]], text[cand["w1"]]) == ("today", "you")
+    assert cand["ratings"]["hook"] == 9 and cand["score"] == 78
+
+
+def test_editor_pass_asks_again_about_clips_it_got_no_answer_for(monkeypatch):
+    from app import highlights, llm
+    words = [W(f"w{i}", i * .5, i * .5 + .45) for i in range(120)]
+    asked = []
+
+    def fake(system, prompt, **k):
+        nums = [int(x) for x in re.findall(r"CLIP (\d+):", prompt)]
+        asked.append(nums)
+        # answers only for the first clip it sees, as a bare list
+        return [{"clip": nums[0], "first_word": nums[0] * 40, "last_word": nums[0] * 40 + 20, "hook": 8, "payoff": 8,
+                 "clear": 8, "feeling": 8}], "gemini"
+    monkeypatch.setattr(llm, "ask_json", fake)
+    cands = [{"w0": i * 40, "w1": i * 40 + 25, "score": 50, "title": "x"} for i in range(2)]
+    highlights.refine(cands, words, [0.0] * 120, [0.0] * 120, 5, 15)
+    assert asked == [[0, 1], [1]] and all(c["score"] == 80 for c in cands)
+    assert llm.rows([{"clips": [{"a": 1}]}], "clips") == llm.rows([{"a": 1}], "clips") == [{"a": 1}] and llm.rows(None, "x") == []
+
+
+def test_long_transcripts_are_read_in_parts(monkeypatch):
+    from app import highlights, llm
+    sents = [{"i": i, "s": i * 10.0, "e": i * 10.0 + 9, "text": f"line {i} " + "word " * 30} for i in range(200)]
+    asked = []
+
+    def fake(system, prompt, **k):
+        asked.append(prompt)
+        if len(asked) == 2:
+            raise llm.LLMError("busy")
+        i = int(re.search(r"\[(\d+)\]", prompt).group(1))
+        return {"clips": [{"start_sentence": i, "end_sentence": i + 2, "score": 80, "title": "t"}]}, "groq"
+    monkeypatch.setattr(llm, "ask_json", fake)
+    got = highlights.ai_candidates(sents, 20, 40, 6, "en", "auto")
+    assert len(asked) >= 3 and all(len(p) < 15_000 for p in asked)
+    assert len(got) == len(asked) - 1          # the part that failed is skipped, the rest still counts
+
+
+def test_busy_gemini_model_is_replaced_by_its_lighter_sibling(monkeypatch):
+    from app import llm
+    used = []
+
+    def fake(model, *a, **k):
+        used.append(model)
+        if model != llm.GEMINI_BACKUP:
+            raise llm.LLMError("HTTP 503: overloaded")
+        return '{"ok": 1}'
+    monkeypatch.setattr(llm, "_gemini_model", fake)
+    monkeypatch.setattr(llm, "_resting", {})
+    s = {"gemini_model": "gemini-flash-latest"}
+    assert llm._gemini(s, "", "", 10, 0) == llm._gemini(s, "", "", 10, 0) == '{"ok": 1}'
+    assert used == ["gemini-flash-latest", llm.GEMINI_BACKUP, llm.GEMINI_BACKUP]   # not asked again straight away
+
+
+def test_engine_noise_is_not_speech():
+    from app.action import is_wordless
+    assert is_wordless([], 60)
+    assert is_wordless([W("Thank", 1, 2), W("you.", 2, 3)], 120)
+    assert is_wordless([W("हाँ", i, i + 1) for i in range(100)], 100)
+    assert not is_wordless([W(f"word{i % 60}", i * .4, i * .4 + .3) for i in range(200)], 80)
+
+
+def _silent_video(path: Path) -> Path:
+    """Four moving shots and a still title card, no sound."""
+    import subprocess
+    from app.config import FFMPEG
+    shots = ["testsrc2=s=640x360:r=25:d=7", "color=navy:s=640x360:r=25:d=7", "mandelbrot=s=640x360:r=25,trim=duration=7",
+             "testsrc2=s=640x360:r=25:d=7,hue=h=120", "life=s=640x360:r=25:mold=10:ratio=0.2:death_color=red:life_color=yellow,trim=duration=7"]
+    cmd = [FFMPEG, "-y", "-v", "error"]
+    for s in shots:
+        cmd += ["-f", "lavfi", "-i", s]
+    chain = "".join(f"[{i}:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[s{i}];" for i in range(5))
+    subprocess.run(cmd + ["-filter_complex", chain + "".join(f"[s{i}]" for i in range(5)) + "concat=n=5[v]", "-map", "[v]",
+                          "-c:v", "libx264", "-preset", "ultrafast", str(path)], check=True)
+    return path
+
+
+class _Ctx:
+    def progress(self, *a): pass
+    def check_cancel(self): pass
+
+
+def test_silent_video_becomes_a_reel_of_its_best_shots(monkeypatch, tmp_path):
+    from app import llm, projects
+    from app.config import EXPORTS_DIR
+    from app.media import probe
+    monkeypatch.setattr(llm, "available", lambda: [])
+    video = _silent_video(tmp_path / "machine.mp4")
+    with pytest.raises(projects.ProjectError):
+        projects.create(str(video), {"mode": "talk"})
+    p = projects.create(str(video), {"min_len": 10, "max_len": 18, "max_clips": 1, "cover": "off", "resolution": "720"})
+    projects.analyse(_Ctx(), p["id"])
+    p = projects.load(p["id"])
+    clip = p["clips"][0]
+    assert p["method"] == "action" and 2 <= len(clip["parts"]) <= 4
+    assert not any(a < 13.5 and b > 7.5 for a, b in clip["parts"])      # the still card is left out
+    length = sum(b - a for a, b in clip["parts"])
+    assert 7 <= length <= 18.1
+    # drop a shot and put another first
+    parts = clip["parts"][::-1][:2]
+    clip = projects.update_clip(p["id"], clip["id"], {"parts": parts})
+    assert clip["parts"] == parts and clip["start"] == min(a for a, _ in parts)
+    out = projects.render_clip(_Ctx(), p["id"], clip["id"])
+    info = probe(str(EXPORTS_DIR / p["id"] / out["file"]))
+    assert abs(info["duration"] - sum(b - a for a, b in parts)) < 0.3 and (info["width"], info["height"]) == (720, 1280)
+    assert out["script"] == "none"
+    # typing in times turns it into one continuous piece
+    clip = projects.update_clip(p["id"], clip["id"], {"start": 1.0, "end": 9.0})
+    assert "parts" not in clip and (clip["start"], clip["end"]) == (1.0, 9.0)
+    with pytest.raises(projects.ProjectError):
+        projects.update_clip(p["id"], clip["id"], {"parts": [[0, 5]]})
+    projects.delete(p["id"])
+
+
+def test_ai_scores_from_stills_decide_but_never_mix_with_other_scores(monkeypatch):
+    import numpy as np
+    from app import action, llm
+    monkeypatch.setattr(llm, "available", lambda: ["gemini"])
+    monkeypatch.setattr(action, "_still", lambda *a: np.zeros((180, 320, 3), np.uint8))
+    shots = [{"a": i * 8.0, "b": i * 8.0 + 6, "score": 0.9 - i * 0.1, "hist": np.ones(64) / 64} for i in range(5)]
+    before = [c["score"] for c in shots]
+    monkeypatch.setattr(llm, "ask_about_picture", lambda *a, **k: ({"shots": [{"n": 0, "score": 9}]}, "gemini"))
+    assert action.ask_ai(shots, "x", None, "t") == "" and [c["score"] for c in shots] == before
+    rows = [{"n": i, "score": s, "sees": f"shot {i}"} for i, s in enumerate((1, 2, 9, 5, 8))]
+    monkeypatch.setattr(llm, "ask_about_picture", lambda *a, **k: ({"shots": rows}, "gemini"))
+    assert action.ask_ai(shots, "x", None, "t") == "gemini"
+    reel = action.pick_reels(shots, min_len=10, max_len=20, max_clips=1, duration=40)[0]
+    assert reel["parts"][0][0] == 16.0 and [0.0, 6.0] not in reel["parts"]   # the 9 opens; the 1 is not used
+
+
+def test_music_plays_on_a_silent_video(tmp_path):
+    import subprocess
+    from app.config import FFMPEG
+    from app.media import probe
+    video, tune = _silent_video(tmp_path / "v.mp4"), tmp_path / "m.wav"
+    subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=3", str(tune)], check=True)
+    out = render(video_src=str(video), audio_src=None, start=0, end=30, plan={"layout": "fit"}, ass_path=None,
+                 out_path=tmp_path / "o.mp4", workdir=tmp_path, quality="preview", resolution="540", music_file=str(tune),
+                 edit={"parts": [(14.5, 17.0), (0.5, 3.0)], "segments": [(0.0, 5.0)]})
+    info = probe(str(out))
+    assert info["has_audio"] and abs(info["duration"] - 5.0) < 0.2
+
+
+def test_words_around_a_clip_give_exact_cut_times(tmp_path):
+    import json as js
+    from app import projects
+    pid = "ab12cd34ef"
+    words = [W("नमस्ते", 1.0, 1.4), W("दोस्तों", 1.5, 2.0), W("آج", 3.0, 3.4), W("चलो", 3.5, 4.4)]
+    projects.save({"id": pid, "title": "t", "status": "ready", "language": "hi", "options": {"script": "roman"},
+                   "source": {"kind": "file", "path": "x", "duration": 60},
+                   "clips": [{"id": "c1", "start": 0.8, "end": 2.3, "title": "t", "hook": "", "text": "old", "captions": {}}]})
+    folder = projects.PROJECTS_DIR / pid
+    (folder / "words.json").write_text(js.dumps(words), encoding="utf-8")
+    projects._save_quiet(pid, [(2.05, 2.9)])
+    got = projects.words_around(pid, "c1")
+    assert [g["pause"] for g in got] == [False, True, False, True]
+    assert all(g["w"].isascii() for g in got) and got[2]["from"] == 2.78 and got[1]["to"] == 2.4
+    clip = projects.update_clip(pid, "c1", {"start": got[2]["from"], "end": got[3]["to"]})
+    assert clip["text"] == "آج चलो" and clip["keep_until"] == clip["end"]    # a hand-made ending is respected
+    projects.delete(pid)
+
+
+# --------------------------------------------------------------------------- sentence-aware cuts, colours, clean joins
+
+def test_hindi_cuts_need_a_finished_verb_not_just_a_pause():
+    from app.highlights import _stops
+    text = "अब आप तो घूमने जा रहे हैं इस जगह पर बहुत ठंड है तो चलो दो मिनट".split()
+    words = [W(t, i * .4, i * .4 + .4) for i, t in enumerate(text)]
+    pauses = [0.4] * len(words)                                   # a noisy video: short "pauses" everywhere
+    ends = [text[i] for i in range(len(words)) if _stops(words, pauses, [0.0] * len(words), i)]
+    assert ends == ["हैं"]                                         # not "रहे | हैं", "इस |", "है | तो" or "दो | मिनट"
+    english = [W(t, i * .4, i * .4 + .4) for i, t in enumerate("we sold the tractor and bought a drill".split())]
+    pauses = [0, 0, 0, .4, .4, 0, 0, .4]
+    assert [i for i in range(8) if _stops(english, pauses, [0.0] * 8, i)] == [3, 7]
+
+
+def test_last_check_moves_cuts_only_to_offered_places(monkeypatch):
+    from app import highlights, llm
+    text = "so yes. I sold the big tractor last year. My bill fell by half. Next we talk about the seeds".split()
+    words = [W(t, i * .5, i * .5 + .45) for i, t in enumerate(text)]
+    none = [0.0] * len(words)
+    seen = []
+
+    def fake(system, prompt, **k):
+        seen.append(prompt)
+        s = re.search(r"S(\d+): \(before: so yes\.\) >>> I sold", prompt).group(1)
+        e = re.search(r"E(\d+): .*by half\. <<<", prompt).group(1)
+        return {"clips": [{"clip": 0, "start": f"S{s}", "end": int(e)}, {"clip": 7, "start": 0, "end": 0}]}, "gemini"
+    monkeypatch.setattr(llm, "ask_json", fake)
+    c = {"w0": 4, "w1": 11, "title": "t"}                          # "big ... fell"
+    highlights.check_cuts([c], words, none, none, 4, 12)
+    assert (text[c["w0"]], text[c["w1"]]) == ("I", "half.")
+    c = {"w0": 4, "w1": 11, "title": "t"}
+    highlights.check_cuts([c], words, none, none, 1, 1)            # would break the length limit: nothing changes
+    assert (c["w0"], c["w1"]) == (4, 11)
+
+    def busy(*a, **k):
+        raise llm.LLMError("busy")
+    monkeypatch.setattr(llm, "ask_json", busy)
+    highlights.check_cuts([c], words, none, none, 4, 12)
+    assert (c["w0"], c["w1"]) == (4, 11)
+
+
+def _colour_at(video: Path, x: int, y: int) -> list[int]:
+    import subprocess
+    from app.config import FFMPEG
+    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(video), "-vf",
+                          f"scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24,crop=8:8:{x}:{y},scale=1:1",
+                          "-frames:v", "1", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return list(out[:3])
+
+
+def test_blurred_background_keeps_its_colour_on_graphics_card_frames(tmp_path):
+    """Frames from the card are nv12; FFmpeg's blur turns those green unless they are converted first."""
+    import subprocess
+    from app.config import FFMPEG
+    from app.render import layout_chain
+    for fmt in ("yuv420p", "nv12"):
+        out = tmp_path / f"{fmt}.mp4"
+        graph = f"[0:v]format={fmt}[x];" + layout_chain({"layout": "fit"}, "x", "lay", 540, 960) + ";[lay]format=yuv420p[v]"
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "color=0xC04020:s=640x360:d=0.2", "-filter_complex", graph,
+                        "-map", "[v]", "-c:v", "libx264", "-crf", "8", "-colorspace", "bt709", str(out)], check=True)
+        r, g, b = _colour_at(out, 60, 60)
+        assert r > 120 and g < 80 and b < 70, (fmt, r, g, b)
+
+
+def test_phone_hdr_keeps_its_colours(tmp_path):
+    import subprocess
+    from app import media
+    from app.config import FFMPEG
+    if not media._can_tonemap():
+        pytest.skip("this FFmpeg has no zscale")
+    src = tmp_path / "phone.mp4"
+    made = subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "color=0xE02020:s=640x360:r=25:d=0.6,format=gbrpf32le",
+                           "-vf", "zscale=pin=709:tin=bt709:min=gbr:rin=pc:p=2020:t=arib-std-b67:m=2020_ncl:r=tv:npl=203,format=yuv420p10le",
+                           "-c:v", "libx265", "-x265-params", "log-level=error", "-color_primaries", "bt2020",
+                           "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", str(src)], capture_output=True)
+    if made.returncode:
+        pytest.skip("this FFmpeg can't make HDR test video")
+    assert media.is_hdr(str(src)) and not media.is_hdr("https://example.com/v.mp4")
+    got = {}
+    for hdr in (True, False):
+        out = render(video_src=str(src), audio_src=None, start=0, end=0.6, plan={"layout": "fit", "hdr": hdr}, ass_path=None,
+                     out_path=tmp_path / f"{hdr}.mp4", workdir=tmp_path, quality="preview", resolution="540")
+        r, g, b = _colour_at(out, 270, 480)
+        got[hdr] = r - (g + b) / 2
+    assert got[True] > 150 and got[True] > got[False] + 30         # a strong red again, not a greyish one
+
+
+def test_jump_cuts_do_not_click(tmp_path):
+    """Cutting a tone mid-wave leaves a jump in the sound; the joins are faded for a few milliseconds."""
+    import subprocess
+    from app.config import FFMPEG
+    src = tmp_path / "tone.mp4"
+    subprocess.run([FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=320x180:r=25:d=4", "-f", "lavfi", "-i",
+                    "sine=100:r=48000:d=4", "-shortest", "-c:v", "libx264", "-preset", "ultrafast", str(src)], check=True)
+    out = render(video_src=str(src), audio_src=str(src), start=0, end=4, plan={"layout": "fit"}, ass_path=None, loudnorm=False,
+                 out_path=tmp_path / "o.mp4", workdir=tmp_path, quality="preview", resolution="540",
+                 edit={"segments": [(0.0, 1.0025), (1.5, 2.5075), (3.0, 3.8)]})
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", str(out), "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+                         capture_output=True, check=True).stdout
+    x = np.frombuffer(raw, np.float32)[4800:-4800]
+    smooth = np.abs(np.diff(x[:9600])).max()
+    assert np.abs(np.diff(x)).max() < 2.5 * smooth
+
+
+def test_decoding_on_the_card_is_only_used_with_its_encoder():
+    from app.render import _DECODE, _decode_with
+    args = [_DECODE, "-ss", "1", "-i", "a.mp4", "-i", "b.m4a"]
+    assert _decode_with(args, "nvenc") == ["-hwaccel", "cuda", "-ss", "1", "-i", "a.mp4", "-i", "b.m4a"]
+    assert _decode_with(args, "x264") == args[1:]
+
+
+def test_cropped_web_videos_are_read_from_a_bigger_stream(monkeypatch):
+    from app import projects, youtube
+    plan = {"layout": "crop", "crop_w": 608, "crop_h": 1080, "pieces": [(0, 5, 300.0, 300.0)]}
+    monkeypatch.setattr(youtube, "stream_urls", lambda url, q: {"video": q, "headers": {"a": "b"}, "width": 2560, "height": 1440})
+    video, headers, bigger = projects._other_stream({"url": "u"}, "sharp", "small", None, 1920, 1080, plan)
+    assert video == "sharp" and headers == {"a": "b"} and bigger["crop_h"] == 1440 and bigger["pieces"][0][2] == 400.0
+
+    def refuse(url, q):
+        raise youtube.YouTubeError("no")
+    monkeypatch.setattr(youtube, "stream_urls", refuse)
+    assert projects._other_stream({"url": "u"}, "sharp", "small", None, 1920, 1080, plan) == ("small", None, plan)

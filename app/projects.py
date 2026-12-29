@@ -11,21 +11,23 @@ import time
 import uuid
 from pathlib import Path
 
-from app import highlights, languages_ai, options as optmod, posts, reels, reframe, youtube
+import numpy as np
+
+from app import action, facebook, highlights, languages_ai, listen, options as optmod, posts, reels, reframe, youtube
 from app.captions import HOOK_TOP, build_ass, hook_layout, hook_place, lines_for_editing, lines_from_edits
-from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS
+from app.config import EXPORTS_DIR, PROJECTS_DIR, VIDEO_EXTENSIONS, load_settings
 from app.jobs import JobContext
 from app.language import (build_sentences, group_caption_lines, has_hindi_script, has_urdu,
-                          transliterate_devanagari)
-from app.media import MediaError, detect_scenes, find_silences, probe
+                          transliterate_devanagari, urdu_to_devanagari)
+from app.media import MediaError, detect_scenes, find_silences, is_hdr, probe
 from app.render import SIZES, render, save_cover
 from app import cover as covers
-from app.transcribe import transcribe
+from app.transcribe import NoSpeechError, transcribe
 
 log = logging.getLogger("flamingo")
 _lock = threading.RLock()
+_send_lock = threading.Lock()
 
-LANGUAGES, SCRIPTS, LAYOUTS = optmod.LANGUAGES, optmod.SCRIPTS, optmod.LAYOUTS
 
 
 class ProjectError(ValueError):
@@ -70,6 +72,16 @@ def load_words(pid: str) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
 
 
+def _save_quiet(pid: str, quiet: list) -> None:
+    (_dir(pid) / "quiet.json").write_text(json.dumps(quiet), encoding="utf-8")
+
+
+def load_quiet(pid: str) -> list[tuple[float, float]]:
+    """Where the video goes quiet ([] for projects analysed before this was measured)."""
+    path = _dir(pid) / "quiet.json"
+    return [tuple(q) for q in json.loads(path.read_text(encoding="utf-8"))] if path.is_file() else []
+
+
 def list_projects() -> list[dict]:
     out = []
     for p in PROJECTS_DIR.glob("*/project.json"):
@@ -79,7 +91,8 @@ def list_projects() -> list[dict]:
             continue
         out.append({k: d.get(k) for k in ("id", "title", "status", "created", "updated", "error")}
                    | {"clips": len(d.get("clips", [])), "kind": d["source"]["kind"],
-                      "duration": d["source"].get("duration", 0)})
+                      "duration": d["source"].get("duration", 0), "thumbnail": d["source"].get("thumbnail", ""),
+                      "pages": (d.get("options") or {}).get("facebook_pages", "")})
     return sorted(out, key=lambda x: x.get("updated") or 0, reverse=True)
 
 
@@ -92,21 +105,24 @@ def update_clip(pid: str, clip_id: str, changes: dict) -> dict:
         project = load(pid)
         clip = _find_clip(project, clip_id)
         dur = project["source"].get("duration") or 1e9
-        if "start" in changes or "end" in changes:
+        if "parts" in changes:
+            _set_parts(clip, changes["parts"], dur)
+        elif "start" in changes or "end" in changes:
             start = float(changes.get("start", clip["start"]))
             end = float(changes.get("end", clip["end"]))
-            start, end = max(0.0, start), min(dur, end)
+            start, end = round(max(0.0, start), 2), round(min(dur, end), 2)
             if end - start < 1.0:
                 raise ProjectError("A clip must be at least 1 second long")
             if end - start > 300:
                 raise ProjectError("A clip can be at most 5 minutes long")
-            if (start, end) != (clip["start"], clip["end"]):
-                clip["captions"] = {}  # timings changed: regenerate caption lines
-                clip.pop("plan_cache", None)
-                clip.pop("extras", None)
-                clip.pop("cover_cache", None)
-                clip.pop("preview", None)
-            clip["start"], clip["end"] = round(start, 2), round(end, 2)
+            if (start, end) != (clip["start"], clip["end"]) or clip.get("parts"):
+                if end != clip["end"]:  # an ending set by hand is kept, also when it is after the last word
+                    clip["keep_until"] = end
+                _forget_cut(clip)
+                clip.pop("parts", None)
+                clip["start"], clip["end"] = start, end
+                spoken = " ".join(w["w"] for w in clip_words(clip, load_words(pid)))
+                clip["text"] = spoken or clip.get("text", "")
         for key in ("title", "hook"):
             if key in changes:
                 clip[key] = str(changes[key])[:150]
@@ -116,6 +132,52 @@ def update_clip(pid: str, clip_id: str, changes: dict) -> dict:
             clip["selected"] = bool(changes["selected"])
         save(project)
         return clip
+
+
+def _forget_cut(clip: dict) -> None:
+    """Everything that was worked out for the old start and end."""
+    clip["captions"] = {}
+    for key in ("plan_cache", "extras", "cover_cache", "preview"):
+        clip.pop(key, None)
+
+
+def _set_parts(clip: dict, parts, dur: float) -> None:
+    """Shots of a wordless clip, in playing order (the user removed some, or moved one to the front)."""
+    try:
+        clean = [[round(max(0.0, float(a)), 2), round(min(dur, float(b)), 2)] for a, b in parts]
+    except (TypeError, ValueError) as exc:
+        raise ProjectError("These shots could not be read") from exc
+    if not clip.get("parts") or not clean or len(clean) > 40 or any(b - a < 0.5 for a, b in clean):
+        raise ProjectError("A clip needs at least one shot")
+    _forget_cut(clip)
+    clip.update(parts=clean, start=min(p[0] for p in clean), end=max(p[1] for p in clean))
+
+
+def words_around(pid: str, clip_id: str, room: float = 30.0) -> list[dict]:
+    """The words in and around a clip, to choose where it starts and ends. `from` / `to`: where to cut so that the
+    clip starts / ends with this word, in the silence next to it."""
+    project = load(pid)
+    clip = _find_clip(project, clip_id)
+    roman = resolve_script(project) == "roman"
+    words, quiet, out = load_words(pid), load_quiet(pid), []
+    for i, w in enumerate(words):
+        if w["e"] < clip["start"] - room or w["s"] > clip["end"] + room:
+            continue
+        text = urdu_to_devanagari(w["w"]) if has_urdu(w["w"]) else w["w"]
+        said = listen.word_end(w)
+        before = listen.word_end(words[i - 1]) if i else 0.0
+        after = words[i + 1]["s"] if i + 1 < len(words) else said + 1.0
+        out.append({"w": transliterate_devanagari(text) if roman else text, "s": w["s"],
+                    "from": listen.snap_start(w["s"], quiet, floor=min(before, w["s"])),
+                    "to": listen.snap_end(said, quiet, max(after - 0.05, said)), "pause": after - said >= 0.35})
+    return out
+
+
+def about(clip: dict) -> str:
+    """What the AI should know about a clip when it writes titles, covers and posts."""
+    if clip.get("text") or not clip.get("sees"):
+        return clip.get("text", "")
+    return f"(Nothing is said in this clip. The picture shows: {clip['sees']})"
 
 
 def _find_clip(project: dict, clip_id: str) -> dict:
@@ -148,11 +210,13 @@ def create(source: str, options: dict) -> dict:
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ProjectError(f"Unsupported file type {path.suffix}")
         info = probe(str(path))
-        if not info["has_audio"]:
-            raise ProjectError("This video has no audio track, so there's nothing to transcribe.")
+        if not info["has_video"]:
+            raise ProjectError("This file has no picture, only sound.")
+        if not info["has_audio"] and opts["mode"] == "talk":
+            raise ProjectError("This video has no sound. Set “Pick clips by” to Auto or What is seen.")
         st = path.stat()
         src = {"kind": "file", "path": str(path.resolve()), "duration": info["duration"], "width": info["width"],
-               "height": info["height"], "fps": info["fps"], "size": st.st_size, "mtime": int(st.st_mtime)}
+               "height": info["height"], "fps": info["fps"], "has_audio": info["has_audio"], "size": st.st_size, "mtime": int(st.st_mtime)}
         title = path.stem
     project = {"id": pid, "title": title, "created": time.time(), "status": "new", "error": None,
                "source": src, "options": opts, "clips": [], "scenes": [], "sentences": []}
@@ -177,14 +241,18 @@ def analyse(ctx: JobContext, pid: str) -> dict:
     work = _dir(pid) / "work"
     work.mkdir(parents=True, exist_ok=True)
     src = project["source"]
-    opts = project["options"]
+    opts = project["options"] = normalise_options(project["options"])  # older projects lack newer settings
     try:
         # 1) audio, then scene cuts in the background while the speech is transcribed
+        audio: str | None = src.get("path") if src.get("has_audio", True) else None
         if src["kind"] == "url":
             ctx.progress(2, "Fetching the audio track only (no full video download)...")
-            audio = str(youtube.download_audio(src["url"], work, lambda p, m: ctx.progress(2 + p * 0.2, m)))
-        else:
-            audio = src["path"]
+            try:
+                audio = str(youtube.download_audio(src["url"], work, lambda p, m: ctx.progress(2 + p * 0.2, m)))
+            except youtube.YouTubeError as exc:
+                if opts["mode"] != "action":
+                    raise
+                log.warning("No sound for this video: %s", exc)
         found: dict = {}
 
         def scan_scenes() -> None:
@@ -198,29 +266,49 @@ def analyse(ctx: JobContext, pid: str) -> dict:
                 log.warning("Scene scan skipped: %s", exc)
 
         scanner = threading.Thread(target=scan_scenes, name=f"scenes-{pid}", daemon=True)
-        scanner.start()
+        if opts["mode"] != "action":  # that mode looks at every shot itself
+            scanner.start()
         ctx.check_cancel()
 
-        # 2) transcription
-        ctx.progress(25, "Transcribing speech (finding scene cuts alongside)...")
-        result = transcribe(audio, source_id(project), opts["language"], work,
-                            lambda p, m: ctx.progress(25 + p * 0.45, m))
+        # 2) transcription, unless nothing is said
+        result = {"words": [], "engine": "", "language": None}
+        if audio and opts["mode"] != "action":
+            ctx.progress(25, "Transcribing speech (finding scene cuts alongside)...")
+            try:
+                result = transcribe(audio, source_id(project), opts["language"], work,
+                                    lambda p, m: ctx.progress(25 + p * 0.45, m))
+            except NoSpeechError:
+                if opts["mode"] == "talk":
+                    raise
         ctx.progress(70, "Finishing the scene scan...")
-        scanner.join()
+        if scanner.ident:
+            scanner.join()
         scenes = found.get("cuts", [])
         words = result["words"]
+        if opts["mode"] != "talk" and action.is_wordless(words, src.get("duration") or 0):
+            return _analyse_wordless(ctx, project, audio, scenes)
         lang = opts["language"] if opts["language"] != "auto" else result["language"]
         if lang not in ("en", "hi", "hinglish"):
             lang = "hi" if has_hindi_script(" ".join(w["w"] for w in words[:200])) else "en"
         (_dir(pid) / "words.json").write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
-        sentences = build_sentences(words)
+        ctx.progress(71, "Listening for pauses and reactions...")
+        pauses = reactions = None
+        quiet: list = []
+        try:
+            loud = listen.loudness(audio)
+            quiet = listen.quiet_places(loud)
+            pauses, reactions = listen.gaps_after(words, loud, quiet)
+        except Exception as exc:  # noqa: BLE001 - only refines the cuts; the word times still work
+            log.warning("Sound check skipped: %s", exc)
+        _save_quiet(pid, quiet)
+        sentences = build_sentences(words, pauses=pauses, reactions=reactions)
         ctx.check_cancel()
 
         # 3) highlights
         clips, method = highlights.pick_clips(
             sentences, scenes, src.get("duration") or words[-1]["e"], min_len=opts["min_len"],
             max_len=opts["max_len"], max_clips=opts["max_clips"], language=lang, script=opts["script"],
-            focus=opts["focus"],
+            focus=opts["focus"], words=words, pauses=pauses, reactions=reactions, quiet=quiet,
             progress=lambda p, m: ctx.progress(72 + p * 0.26, m))
         for s in sentences:
             s.pop("_tok", None)  # scorer cache, not worth saving
@@ -245,6 +333,51 @@ def analyse(ctx: JobContext, pid: str) -> dict:
     finally:
         for f in work.glob("source_audio.*"):
             f.unlink(missing_ok=True)
+
+
+def _analyse_wordless(ctx: JobContext, project: dict, audio: str | None, scenes: list[float]) -> dict:
+    """Nothing is said: watch the video and build clips from its best shots."""
+    pid, src, opts = project["id"], project["source"], project["options"]
+    video, headers, stills, still_headers = src.get("path"), None, src.get("path"), None
+    if src["kind"] == "url":
+        small, better = youtube.stream_urls(src["url"], "scan"), youtube.stream_urls(src["url"], "faces")
+        video, headers, stills, still_headers = small["video"], small.get("headers"), better["video"], better.get("headers")
+    ctx.progress(71, "Nobody is talking here. Watching the video instead...")
+    frames = action.watch(video, src.get("duration") or 0, headers, lambda p: ctx.progress(71 + p * 0.12, None))
+    if not len(frames):
+        raise ProjectError("The picture could not be read, so no clips were found.")
+    seen = action.look(frames)
+    duration = src.get("duration") or len(frames) / action.FPS
+    del frames
+    loud = listen.loudness(audio) if audio else np.zeros(0, np.float32)
+    ctx.check_cancel()
+    shots = action.pieces(seen, loud, duration)
+    by = ""
+    if opts["ai_look"]:
+        ctx.progress(84, "AI is looking at one still per shot...")
+        by = action.ask_ai(shots, stills, still_headers, project["title"], opts["focus"],
+                           lambda p: ctx.progress(84 + p * 0.1, None))
+    ctx.check_cancel()
+    clips = action.as_clips(action.pick_reels(shots, min_len=opts["min_len"], max_len=opts["max_len"],
+                                              max_clips=opts["max_clips"], duration=duration), project["title"], by)
+    if not clips:
+        raise ProjectError("Nobody talks in this video and no lively shots were found. Try a shorter clip length.")
+    lang = opts["language"] if opts["language"] != "auto" else "hi" if opts["script"] in ("roman", "devanagari") else "en"
+    ctx.progress(95, "Writing titles...")
+    action.name_clips(clips, project["title"], highlights._script_instruction(lang, opts["script"]))
+    if resolve_script({"options": opts, "language": lang}) == "roman":
+        romanise_titles(clips)
+    for c in clips:
+        c.update(selected=True, captions={}, render=None)
+    (_dir(pid) / "words.json").write_text("[]", encoding="utf-8")
+    _save_quiet(pid, [])
+    if src["kind"] == "url" and audio:
+        _keep_audio(pid, Path(audio))
+    project.update(status="ready", scenes=scenes, sentences=[], clips=clips, language=lang, engine="", method=by or "action",
+                   error=None, analysed_with={k: opts[k] for k in sorted(optmod.ANALYSE_KEYS)})
+    save(project)
+    ctx.progress(100, f"Found {len(clips)} clips")
+    return {"project_id": pid, "clips": len(clips)}
 
 
 def _keep_audio(pid: str, downloaded: Path) -> None:
@@ -290,6 +423,15 @@ def resolve_script(project: dict, script: str | None = None) -> str:
     return {"hinglish": "roman", "hi": "devanagari"}.get(lang, "original")
 
 
+def clip_words(clip: dict, words_all: list[dict]) -> list[dict]:
+    """The words spoken in a clip, with clip-relative times. Word times are only accurate to a fraction of a second,
+    so words after the chosen last one are left out even when they seem to start inside the clip."""
+    a, b = clip["start"], clip["end"]
+    until = min(b - 0.05, clip.get("keep_until") or b)
+    return [{"w": w["w"], "s": round(max(0.0, w["s"] - a), 3), "e": round(min(b, w["e"]) - a, 3)}
+            for w in words_all if w["e"] > a + 0.05 and w["s"] < until - 0.01]
+
+
 def caption_lines(project: dict, clip: dict, script: str | None = None, words_all: list[dict] | None = None) -> list[dict]:
     """Caption lines [{s, e, text}] (clip-relative) for a script; generated once and cached on the clip."""
     script = resolve_script(project, script)
@@ -297,9 +439,7 @@ def caption_lines(project: dict, clip: dict, script: str | None = None, words_al
     if cached and not (is_rough(cached) and (in_urdu(cached) or languages_ai.llm.available())):
         return cached
     words_all = words_all if words_all is not None else load_words(project["id"])
-    a, b = clip["start"], clip["end"]
-    words = [{"w": w["w"], "s": round(max(0.0, w["s"] - a), 3), "e": round(min(b, w["e"]) - a, 3)}
-             for w in words_all if w["e"] > a + 0.05 and w["s"] < b - 0.05]
+    words = clip_words(clip, words_all)
     o = normalise_options(project["options"])
     rough = False
     if script == "roman":
@@ -380,7 +520,8 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     src = project["source"]
     work = _dir(pid) / "work"
     work.mkdir(parents=True, exist_ok=True)
-    clip_len = clip["end"] - clip["start"]
+    parts = clip.get("parts")  # a wordless clip: several shots of the video, one after another
+    clip_len = sum(b - a for a, b in parts) if parts else clip["end"] - clip["start"]
 
     ctx.progress(2, "Preparing captions...")
     script = resolve_script(project, opts["script"])
@@ -395,9 +536,8 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     ass = work / f"{clip_id}.ass"
 
     # Reels edit: which parts of the clip play, and in what order (cold open first, pauses cut out)
-    a0, b0 = clip["start"], clip["end"]
-    src_words = [{"w": w["w"], "s": round(max(0.0, w["s"] - a0), 3), "e": round(min(b0, w["e"]) - a0, 3)}
-                 for w in load_words(pid) if w["e"] > a0 + 0.05 and w["s"] < b0 - 0.05]
+    a0 = clip["start"]
+    src_words = [] if parts else clip_words(clip, load_words(pid))
     extras = {"cold": None, "keys": []}
     if src_words and (opts["cold_open"] or (opts["keyword_pop"] and opts["captions"])):
         extras = _clip_extras(pid, clip, src_words, project.get("sentences", []), ctx)
@@ -409,13 +549,14 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
                 silences = find_silences(sound, a0, clip_len)
             except MediaError as exc:
                 log.warning("Pause detection skipped: %s", exc)
-    segments = reels.keep_segments(src_words, clip_len, reels.GAPS[opts["trim_silence"]], opts["tight_end"], silences)
+    segments = reels.keep_segments(src_words, clip_len, reels.GAPS[opts["trim_silence"]], opts["tight_end"], silences,
+                                   keep_until=(clip.get("keep_until") or 0.0) - a0)
     cold = tuple(extras["cold"]) if opts["cold_open"] and extras.get("cold") else None
     if cold and silences:
         cold = reels.snap_span(cold, silences)
     timeline, out_len = reels.build_timeline(segments, cold)
 
-    if opts["captions"]:
+    if opts["captions"] and not parts:
         lines = caption_lines(project, clip, script)
         with _lock:  # persist generated caption cache without clobbering concurrent edits
             fresh = load(pid)
@@ -438,7 +579,7 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
             word_lines, line_texts = reels.map_lines(word_lines, timeline, line_texts)
     else:
         words, word_lines, line_texts = [], [], None
-    show = {"captions": opts["captions"], "hook_top": HOOK_TOP}
+    show = {"captions": bool(words), "hook_top": HOOK_TOP}
 
     def make_ass(pos_pct: float) -> None:
         build_ass(words, ass, clip_len=out_len, style=opts["style"],
@@ -452,9 +593,11 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     edit = {"segments": segments, "cold": cold, "zoom": reels.ZOOMS[opts["punch_zoom"]], "zoom_start": zoom_start,
             "zoom_toggles": zoom_toggles, "bar": opts["highlight"] if opts["progress_bar"] else None,
             "music_volume": opts["music_volume"] / 100}
+    if parts:  # zooming in would cut off the machine, and there are no words to time it to
+        edit.update(parts=[tuple(p) for p in parts], zoom=0.0)
     music = _music_path(opts["music_file"])
 
-    ctx.progress(8, "Finding faces for 9:16 framing...")
+    ctx.progress(8, "Joining the shots..." if parts else "Finding faces for 9:16 framing...")
     headers = None
     if src["kind"] == "url":
         urls = youtube.stream_urls(src["url"], "render")
@@ -462,20 +605,25 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         audio_src = _local_audio(pid, src["url"], ctx) or audio_src
         w, h = urls["width"] or src.get("width", 0), urls["height"] or src.get("height", 0)
     else:
-        video_src = audio_src = src["path"]
+        video_src = src["path"]
+        audio_src = src["path"] if src.get("has_audio", True) else None
         w, h = src["width"], src["height"]
     # Face tracking is the slow part; reuse it when only captions / output settings changed.
-    check_subs = opts["layout"] == "auto" and opts["own_subs"] != "off"
-    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h, "people"] + ([True] if check_subs else [])
+    check_subs = opts["layout"] == "auto" and opts["own_subs"] != "off" and not parts
+    plan_key = [clip["start"], clip["end"], opts["layout"], opts["tracking"], w, h, "people"] + ([True] if check_subs else []) + ([parts] if parts else [])
     cached = clip.get("plan_cache") or {}
     if cached.get("key") == plan_key:
         plan = cached["plan"]
         ctx.progress(12, "Reusing face framing from the last export...")
+    elif parts:  # keep the whole subject in view
+        plan = reframe.plan(video_src, 0.0, clip_len, w, h, [], "center" if opts["layout"] == "center" else "blur")
     else:
         face_src, face_headers = _face_source(src, video_src, headers, w, h) if opts["layout"] in ("auto", "face") \
             else (video_src, headers)
         plan = reframe.plan(face_src, clip["start"], clip["end"], w, h, project.get("scenes", []), opts["layout"],
                             headers=face_headers, tracking=opts["tracking"], check_subtitles=check_subs)
+    if src["kind"] != "url":
+        plan = {**plan, "hdr": is_hdr(video_src)}
     ctx.check_cancel()
     own_subs = bool(plan.get("own_subs")) and check_subs
     if own_subs and opts["own_subs"] == "fit_off" and show["captions"]:
@@ -497,7 +645,7 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     if preview:
         out = out_dir / f"preview_{clip_id}.mp4"
         if src["kind"] == "url":  # the small stream is much quicker to fetch and decode
-            video_src, headers, render_plan = _small_stream(src, video_src, headers, w, h, plan)
+            video_src, headers, render_plan = _other_stream(src, "faces", video_src, headers, w, h, plan)
         return _render_preview(ctx, pid, clip_id, span=(clip["start"], clip["end"]), video_src=video_src, audio_src=audio_src, plan=render_plan,
                                ass=ass, out=out, work=work, headers=headers, opts=opts, edit=edit, music=music,
                                out_len=out_len, plan_key=plan_key, full_plan=plan, own_subs=own_subs)
@@ -506,7 +654,9 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
         cover = _designed_cover(ctx, pid, clip_id, opts, script, src=src, video_src=video_src, headers=headers,
                                 w=w, h=h, plan=plan, cold=cold, out_jpg=out.with_suffix(".jpg"))
     intro = cover if cover and opts["cover_intro"] else None
-    render(video_src=video_src, audio_src=audio_src, start=clip["start"], end=clip["end"], plan=plan,
+    if src["kind"] == "url" and plan.get("layout") == "crop":  # only part of the picture is used: start from a bigger one
+        video_src, headers, render_plan = _other_stream(src, "sharp", video_src, headers, w, h, plan)
+    render(video_src=video_src, audio_src=audio_src, start=clip["start"], end=clip["end"], plan=render_plan,
            ass_path=ass, out_path=out, workdir=work, headers=headers, loudnorm=opts["loudnorm"],
            resolution=opts["resolution"], quality=opts["quality"], edit=edit, music_file=music, intro_image=intro,
            progress=lambda p, m: ctx.progress(18 + p * 0.8, m))
@@ -543,6 +693,19 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
                        "cold_open": bool(cold), "cuts": len(segments) - 1,
                        "cover": f"/exports/{pid}/{cover.name}" if cover else None}
         save(project)
+    if opts["auto_facebook"]:
+        # Only Pages that don't have this clip yet: a re-export is never posted twice.
+        sent = (c.get("facebook") or {}).get("sent") or {}
+        chosen = [p for p in opts["facebook_pages"].split("|") if p]
+        if not chosen:
+            _facebook_result(pid, clip_id, {}, "Tick at least one Page in this project's Settings")
+        elif todo := [p for p in chosen if p not in sent]:
+            ctx.progress(99, "Sending to Facebook...")
+            try:
+                send_to_facebook(pid, clip_id, todo)
+            except ProjectError as exc:  # the export itself is fine: the reason is shown on the clip card
+                log.warning("Not sent to Facebook: %s", exc)
+                _facebook_result(pid, clip_id, {}, str(exc))
     ctx.progress(100, f"Exported {out.name}")
     return c["render"]
 
@@ -558,17 +721,17 @@ def fit_caption_pos(pos_pct: float, size_pct: float, w: int, h: int) -> float:
     return round(max(3.0, bottom - text - 1.5), 1)
 
 
-def _small_stream(src: dict, video_src: str, headers: dict | None, w: int, h: int, plan: dict):
-    """(video, headers, plan) for the <=360p web stream, with the framing scaled to its size."""
+def _other_stream(src: dict, quality: str, video_src: str, headers: dict | None, w: int, h: int, plan: dict):
+    """(video, headers, plan) for the same web video at another size, with the framing scaled to it."""
     try:
-        small = youtube.stream_urls(src["url"], "faces")
+        other = youtube.stream_urls(src["url"], quality)
     except youtube.YouTubeError as exc:
-        log.info("Small stream for the preview unavailable: %s", exc)
+        log.info("Stream '%s' unavailable: %s", quality, exc)
         return video_src, headers, plan
-    sw, sh = small.get("width") or 0, small.get("height") or 0
+    sw, sh = other.get("width") or 0, other.get("height") or 0
     if not (sw and sh and w and h and abs(sw / sh - w / h) < 0.05):
         return video_src, headers, plan
-    return small["video"], small.get("headers"), scale_plan(plan, sw / w)
+    return other["video"], other.get("headers"), scale_plan(plan, sw / w)
 
 
 def scale_plan(plan: dict, k: float) -> dict:
@@ -608,7 +771,7 @@ def clip_ideas(pid: str, clip_id: str) -> dict:
         raise ProjectError("Ideas need an AI key (Gemini or Groq) in Settings")
     script = resolve_script(project, project["options"].get("script"))
     try:
-        got = covers.ideas(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""),
+        got = covers.ideas(clip.get("title", ""), clip.get("hook", ""), about(clip),
                            project.get("language") or "", script)
     except llm.LLMError as exc:
         raise ProjectError(f"The AI couldn't write ideas right now: {exc}") from exc
@@ -638,7 +801,7 @@ def write_post(pid: str, clip_id: str, file: Path | None = None, again: bool = T
             raise ProjectError("Post text needs an AI key (Gemini or Groq) in Settings")
         script = resolve_script(project, project["options"].get("script"))
         try:
-            post = posts.write_post(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""), project.get("language") or "",
+            post = posts.write_post(clip.get("title", ""), clip.get("hook", ""), about(clip), project.get("language") or "",
                                     script, project.get("title", ""))
         except llm.LLMError as exc:
             raise ProjectError(f"The AI couldn't write the post right now: {exc}") from exc
@@ -657,13 +820,50 @@ def write_post(pid: str, clip_id: str, file: Path | None = None, again: bool = T
     return post
 
 
+def send_to_facebook(pid: str, clip_id: str, pages: list[str], again: bool = False) -> dict:
+    """Copy an exported clip and its caption into the folders of these Pages, which PostGenie watches.
+    `again`: also send it to Pages that already have it. One Page failing doesn't stop the others."""
+    pages = list(dict.fromkeys(pages))
+    if not pages:
+        raise ProjectError("Tick at least one Facebook Page")
+    with _send_lock:  # two quick clicks must not post twice
+        clip = _find_clip(load(pid), clip_id)
+        had = (clip.get("facebook") or {}).get("sent") or {}
+        if not again and any(p in had for p in pages):
+            raise ProjectError("This clip was already sent to " + ", ".join(p for p in pages if p in had))
+        if not clip.get("render"):
+            raise ProjectError("Export the clip first")
+        folder = load_settings()["facebook_folder"]
+        if not folder:
+            raise ProjectError("Choose the Facebook folder in ⚙ Settings first")
+        video = EXPORTS_DIR / pid / Path(clip["render"]["file"]).name
+        text = facebook.caption(clip.get("post"), clip.get("title") or "")
+        done, failed = {}, []
+        for page in pages:
+            try:
+                done[page] = {"file": facebook.send(video, folder, page, text).name, "at": time.time()}
+            except facebook.SendError as exc:
+                failed.append(f"{page}: {exc}")
+        return _facebook_result(pid, clip_id, done, "; ".join(failed))
+
+
+def _facebook_result(pid: str, clip_id: str, sent: dict, error: str) -> dict:
+    """Remember on the clip which Pages have it, and what went wrong last time (if anything)."""
+    with _lock:
+        project = load(pid)
+        clip = _find_clip(project, clip_id)
+        clip["facebook"] = {"sent": {**((clip.get("facebook") or {}).get("sent") or {}), **sent}, "error": error}
+        save(project)
+        return clip["facebook"]
+
+
 def _face_source(src: dict, video_src: str, headers: dict | None, w: int, h: int) -> tuple[str, dict | None]:
     """A 360p stream is plenty for finding faces and much lighter to decode than the export stream."""
     if src["kind"] == "url":
         try:
-            small = youtube.stream_urls(src["url"], "faces")
-            if small["width"] and small["height"] and abs(small["width"] / small["height"] - w / max(1, h)) < 0.05:
-                return small["video"], small.get("headers")
+            other = youtube.stream_urls(src["url"], "faces")
+            if other["width"] and other["height"] and abs(other["width"] / other["height"] - w / max(1, h)) < 0.05:
+                return other["video"], other.get("headers")
         except youtube.YouTubeError as exc:
             log.info("Small stream for face tracking unavailable: %s", exc)
     return video_src, headers
@@ -678,7 +878,12 @@ def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src
     a0, b0 = clip["start"], clip["end"]
     key = [a0, b0, w, h]
     cache = clip.get("cover_cache") or {}
-    if cache.get("key") != key:
+    parts = clip.get("parts")
+    if parts:
+        if next_face:
+            cache["pick"] = cache.get("pick", 0) + 1
+        cache = {"key": key, "cands": [], "pick": cache.get("pick", 0) % len(parts)}
+    elif cache.get("key") != key:
         ctx.progress(13, "Finding the best face for the cover...")
         face_src, face_headers = _face_source(src, video_src, headers, w, h)
         try:
@@ -692,7 +897,7 @@ def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src
     text = clip.get("cover_text")
     if text is None:  # first time: the AI writes it (an empty string means "no title")
         ctx.progress(15, "Writing the cover title...")
-        got = covers.cover_title(clip.get("title", ""), clip.get("hook", ""), clip.get("text", ""),
+        got = covers.cover_title(clip.get("title", ""), clip.get("hook", ""), about(clip),
                                  project.get("language") or "", script)
         words = got["text"]
         if script == "roman" and has_hindi_script(words):
@@ -709,6 +914,9 @@ def _designed_cover(ctx, pid: str, clip_id: str, opts: dict, script: str, *, src
     cands = cache.get("cands") or []
     face = cands[cache.get("pick", 0) % len(cands)] if cands else None
     clip_t = face["t"] if face else (cold[0] + 0.4 if cold else min(1.2, (b0 - a0) / 2))
+    if parts:  # the middle of a shot; the strongest one is first
+        a, b = parts[cache["pick"]]
+        clip_t = (a + b) / 2 - a0
     out_w, out_h = SIZES.get(str(opts["resolution"]), SIZES["1080"])
     ctx.progress(17, "Designing the cover...")
     return covers.make_cover(video_src=video_src, headers=headers, at=a0 + clip_t, face=face, src_w=w, src_h=h,
@@ -798,7 +1006,7 @@ def add_clip(pid: str, start: float, end: float, title: str = "") -> dict:
             raise ProjectError("A clip can be at most 5 minutes long")
         words = [w for w in load_words(pid) if w["e"] > start and w["s"] < end]
         text = " ".join(w["w"] for w in words)
-        clip = {"id": uuid.uuid4().hex[:8], "start": round(start, 2), "end": round(end, 2), "s0": None, "s1": None,
+        clip = {"id": uuid.uuid4().hex[:8], "start": round(start, 2), "end": round(end, 2),
                 "title": (title or highlights._auto_title(text) if text else title or "My clip")[:150],
                 "hook": "", "score": 0, "reason": "Added by you", "source": "manual", "text": text,
                 "selected": True, "captions": {}, "render": None}

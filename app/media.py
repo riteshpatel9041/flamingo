@@ -86,6 +86,22 @@ def probe(src: str) -> dict:
     return info
 
 
+def is_hdr(src: str) -> bool:
+    """HDR10 / Dolby Vision / HLG, as recorded by most newer phones. Web streams are always asked for without it."""
+    if str(src).startswith(("http://", "https://")) or not _can_tonemap():
+        return False
+    res = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer",
+               "-of", "csv=p=0", str(src)], timeout=60)
+    return res.stdout.decode("utf-8", "replace").strip().strip(",") in ("smpte2084", "arib-std-b67")
+
+
+@lru_cache(maxsize=1)
+def _can_tonemap() -> bool:
+    """Small FFmpeg builds come without zscale."""
+    listing = run([FFMPEG, "-hide_banner", "-filters"], timeout=30).stdout
+    return b" zscale " in listing and b" tonemap " in listing
+
+
 def extract_audio(src: str, out_path: Path, *, bitrate: str = "32k", start: float | None = None,
                   duration: float | None = None, wav: bool = False) -> Path:
     """Small mono 16 kHz audio: MP3 for cloud upload (~240 KB/min) or WAV for local Whisper."""
@@ -138,14 +154,24 @@ def input_args(src: str, headers: dict | None = None) -> list[str]:
     return args + ["-reconnect", "1", "-reconnect_on_http_error", "403,429,5xx", "-reconnect_delay_max", "8"]
 
 
+def small_decoders(src: str, width: int, height: int = -2) -> list[tuple[list[str], str]]:
+    """Ways to read a video at a small size, fastest first: (options before -i, start of the filter chain).
+    On NVIDIA cards frames are shrunk on the card; copying full-size frames back is what takes the time."""
+    ways = [(["-hwaccel", "auto"], ""), ([], "")]
+    if not str(src).startswith(("http://", "https://")) and nvenc_available():
+        ways.insert(0, (["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+                        f"scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12,"))
+    return ways
+
+
 def detect_scenes(src: str, *, threshold: float = 0.32, duration: float = 0.0,
                   headers: dict | None = None) -> list[float]:
     """Return scene-cut timestamps (seconds). Decodes at tiny resolution with hardware decode if possible."""
     require_ffmpeg()
     vf = f"scale=192:-2,select='gt(scene,{threshold})',showinfo"
     base = [FFMPEG, "-hide_banner", "-nostats", "-loglevel", "info"]
-    for hw in (["-hwaccel", "auto"], [], []):  # last pass: plain retry (YouTube can refuse a request once)
-        res = run(base + hw + input_args(src, headers) + ["-i", src, "-an", "-sn", "-vf", vf, "-f", "null", "-"])
+    for hw, shrink in small_decoders(src, 192) + [([], "")]:  # last: a plain retry (YouTube can refuse a request once)
+        res = run(base + hw + input_args(src, headers) + ["-i", src, "-an", "-sn", "-vf", shrink + vf, "-f", "null", "-"])
         if res.returncode == 0:
             text = res.stderr.decode("utf-8", "replace")
             cuts = sorted({round(float(m.group(1)), 2) for line in text.splitlines()

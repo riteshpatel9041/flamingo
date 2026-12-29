@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.config import FFMPEG, FONTS_DIR, load_settings
@@ -17,29 +19,35 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OUT_W, OUT_H = 1080, 1920
 SIZES = {"1080": (1080, 1920), "720": (720, 1280), "540": (540, 960)}  # 540: quick preview
 # (NVENC cq, x264 crf, max bitrate). Shorts/Reels/TikTok re-encode uploads to ~4-6 Mbps, so more is wasted.
-QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "6M"), "small": (29, 27, "3500K"),
+QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "8M"), "small": (29, 27, "3500K"),
            "preview": (30, 28, "2500K")}  # quick preview: fastest encoder settings
 
 INTRO = 0.1  # seconds the cover shows as the first frame
+FADE = 0.008  # sound fades this long on both sides of a cut: too short to hear, long enough to avoid a click
+# HDR (most new phones record it) squeezed into normal colours; shown as it is, it looks grey and washed out
+TONEMAP = ("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0,"
+           "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,")
 
 
 def layout_chain(plan: dict, src: str, out: str, out_w: int = OUT_W, out_h: int = OUT_H, shift: float = 0.0) -> str:
-    """9:16 framing for one input. `shift`: the input starts this many seconds into the clip."""
+    """9:16 framing for one input. `shift`: the input starts this many seconds into the clip.
+    `plan["hdr"]`: the source is HDR (colours are converted after scaling, on fewer pixels)."""
     layout = plan.get("layout", "fit")
+    tone = TONEMAP if plan.get("hdr") else ""
     if layout == "crop":
         pieces = [(t0 - shift, t1 - shift, x0, x1) for t0, t1, x0, x1 in plan["pieces"]]
         x = crop_x_expr(pieces)
         return (f"[{src}]crop=w={plan['crop_w']}:h={plan['crop_h']}:x='{x}':y=0,"
-                f"scale={out_w}:{out_h}:flags=lanczos:out_range=tv,setsar=1[{out}]")
+                f"scale={out_w}:{out_h}:flags=lanczos:out_range=tv,{tone}setsar=1[{out}]")
     if layout == "vertical":
         return (f"[{src}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv,"
-                f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[{out}]")
-    # fit over a blurred copy of itself
+                f"{tone}pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[{out}]")
+    # Fit over a blurred copy of itself. The blur needs yuv420p: with the graphics card's nv12 frames it turns green.
     return (f"[{src}]split=2[{out}_b][{out}_f];"
-            f"[{out}_b]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,"
-            f"scale={out_w}:{out_h}:out_range=tv,eq=brightness=-0.08,setsar=1[{out}_bg];"
+            f"[{out}_b]scale=270:480:force_original_aspect_ratio=increase:out_range=tv,crop=270:480,{tone}format=yuv420p,"
+            f"boxblur=10:2,eq=brightness=-0.08,scale={out_w}:{out_h}:flags=bilinear,setsar=1[{out}_bg];"
             f"[{out}_f]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv,"
-            f"setsar=1[{out}_fg];[{out}_bg][{out}_fg]overlay=(W-w)/2:(H-h)/2[{out}]")
+            f"{tone}setsar=1[{out}_fg];[{out}_bg][{out}_fg]overlay=(W-w)/2:(H-h)/2[{out}]")
 
 
 def video_filter(plan: dict, ass_name: str | None, out_w: int = OUT_W, out_h: int = OUT_H) -> str:
@@ -61,17 +69,22 @@ def build_graph(*, plan: dict, ass_name: str | None, out_w: int, out_h: int, edi
     if a_main:
         g.append(f"[{a_main}]asplit={n}" + "".join(f"[as{i}]" for i in range(n)) if n > 1 else f"[{a_main}]anull[as0]")
     parts = []
+
+    def soft(length: float) -> str:
+        if n + bool(cold) < 2 or length < 4 * FADE:
+            return ""
+        return f",afade=t=in:d={FADE},afade=t=out:st={length - FADE:.3f}:d={FADE}"
     if cold and v_cold:
         clen = cold[1] - cold[0]
         g.append(layout_chain(plan, v_cold, "layc", out_w, out_h, shift=cold[0]))
         g.append(f"[layc]trim=duration={clen:.3f},setpts=PTS-STARTPTS[vc]")
         if a_main:
-            g.append(f"[{a_cold}]atrim=duration={clen:.3f},asetpts=PTS-STARTPTS[ac]")
+            g.append(f"[{a_cold}]atrim=duration={clen:.3f},asetpts=PTS-STARTPTS{soft(clen)}[ac]")
         parts.append(("vc", "ac"))
     for i, (a, b) in enumerate(segs):
         g.append(f"[vs{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[v{i}]")
         if a_main:
-            g.append(f"[as{i}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[a{i}]")
+            g.append(f"[as{i}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS{soft(b - a)}[a{i}]")
         parts.append((f"v{i}", f"a{i}"))
     if len(parts) > 1:
         ins = "".join(f"[{v}][{a}]" if a_main else f"[{v}]" for v, a in parts)
@@ -108,12 +121,33 @@ def build_graph(*, plan: dict, ass_name: str | None, out_w: int, out_h: int, edi
             g.append(f"[voice][duck]amix=inputs=2:duration=first:normalize=0,{norm}{fmt}[a]")
         else:
             g.append(f"[ca]{norm}{fmt}[a]")
+    elif music:  # a silent video: the music is all there is
+        g.append(f"[{music}]{norm_fmt(edit)},afade=t=out:st={max(0.0, edit['out_len'] - 1.2):.2f}:d=1.2[a]")
     return ";".join(g)
 
 
-def _fetch_piece(src: str, headers: dict | None, at: float, length: float, workdir: Path) -> str | None:
+def norm_fmt(edit: dict) -> str:
+    norm = "loudnorm=I=-14:TP=-1.5:LRA=11," if edit.get("loudnorm", True) else ""
+    return norm + "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+
+
+def join_graph(lengths: list[float], videos: list[str], audios: list[str] | None) -> str:
+    """Several shots of the source, one input each, played one after another as [vin] (and [ain])."""
+    g = []
+    for i, n in enumerate(lengths):
+        g.append(f"[{videos[i]}]trim=duration={n:.3f},setpts=PTS-STARTPTS,setsar=1[pv{i}]")
+        if audios:  # tiny fades: no clicks where two shots meet
+            g.append(f"[{audios[i]}]aresample=48000,atrim=duration={n:.3f},asetpts=PTS-STARTPTS,"
+                     f"afade=t=in:d=0.05,afade=t=out:st={max(0.0, n - 0.05):.3f}:d=0.05[pa{i}]")
+    pads = "".join(f"[pv{i}][pa{i}]" if audios else f"[pv{i}]" for i in range(len(lengths)))
+    g.append(f"{pads}concat=n={len(lengths)}:v=1:a={1 if audios else 0}[vin]" + ("[ain]" if audios else ""))
+    return ";".join(g)
+
+
+def _fetch_piece(src: str, headers: dict | None, at: float, length: float, folder: Path,
+                 name: str = "cold_piece.mp4") -> str | None:
     """Copy a few seconds of a web video to a local file (near-lossless), checked for the full length."""
-    out = workdir / "cold_piece.mp4"
+    out = folder / name
     for _ in range(3):
         out.unlink(missing_ok=True)
         res = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *input_args(src, headers),
@@ -127,7 +161,7 @@ def _fetch_piece(src: str, headers: dict | None, at: float, length: float, workd
                     return str(out)
             except MediaError:
                 pass
-    log.warning("Could not fetch the cold-open piece; reading it from the web during the export")
+    log.warning("Could not fetch a piece of the video first; reading it from the web during the export")
     return None
 
 
@@ -138,6 +172,16 @@ def ensure_fonts(workdir: Path) -> None:
         fonts.mkdir(parents=True, exist_ok=True)
         for f in FONTS_DIR.glob("*.[ot]tf"):
             shutil.copy2(f, fonts / f.name)
+
+
+_DECODE = "<decode>"  # stands in the FFmpeg command where the way to decode a picture input goes
+
+
+def _decode_with(inputs: list[str], encoder: str) -> list[str]:
+    """Decode on the graphics card when it also encodes. FFmpeg itself falls back to the processor for formats the
+    card can't read; the x264 retry doesn't touch the card at all."""
+    hw = ["-hwaccel", "cuda"] if encoder == "nvenc" else []
+    return [a for arg in inputs for a in (hw if arg == _DECODE else [arg])]
 
 
 def _check_output(path: Path, dur: float, want_audio: bool) -> str:
@@ -157,14 +201,22 @@ def _check_output(path: Path, dur: float, want_audio: bool) -> str:
     return ""
 
 
-def render(*, video_src: str, audio_src: str | None, start: float, end: float, plan: dict,
+def render(*, workdir: Path, **what) -> Path:
+    """See _render. Pieces of a web video fetched for this export are deleted again, whatever happens."""
+    with tempfile.TemporaryDirectory(prefix="pieces_", dir=workdir, ignore_cleanup_errors=True) as pieces:
+        return _render(workdir=workdir, pieces_dir=Path(pieces), **what)
+
+
+def _render(*, video_src: str, audio_src: str | None, start: float, end: float, plan: dict,
            ass_path: Path | None, out_path: Path, workdir: Path, headers: dict | None = None,
            loudnorm: bool = True, resolution: str = "1080", quality: str = "balanced",
-           edit: dict | None = None, music_file: str | None = None, intro_image: Path | None = None,
+           pieces_dir: Path, edit: dict | None = None, music_file: str | None = None, intro_image: Path | None = None,
            progress=lambda p, m: None) -> Path:
     """`edit` (Reels boost) = {"segments": [(a, b)], "cold": (a, b)|None, "zoom": level, "zoom_start",
     "zoom_toggles", "bar": "#rrggbb"|None, "music_volume", "out_len"}, times relative to `start`.
     `audio_src`: None when the video has no sound; the same path as `video_src` when it carries the sound.
+    `edit["parts"]` = [(a, b)]: source ranges (absolute seconds) that together are the clip, in this order; the other
+    times are then relative to the start of the first one.
     `intro_image`: shown for the first INTRO seconds (the cover as the video's own first frame)."""
     require_ffmpeg()
     edit = dict(edit or {})
@@ -181,10 +233,12 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
         if ass_path.parent.resolve() != workdir.resolve():
             shutil.copy2(ass_path, workdir / ass_name)
 
-    part = out_path.with_name(out_path.stem + ".part" + out_path.suffix)  # unfinished export
+    unfinished = out_path.with_name(out_path.stem + ".part" + out_path.suffix)
     inputs: list[str] = []
 
-    def add(src: str, at: float, length: float, loop: bool = False) -> int:
+    def add(src: str, at: float, length: float, loop: bool = False, picture: bool = False) -> int:
+        if picture:
+            inputs.append(_DECODE)
         inputs.extend(input_args(src, headers if src in (video_src, audio_src) else None))
         if loop:
             inputs.extend(["-stream_loop", "-1"])
@@ -194,22 +248,40 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
         return inputs.count("-i") - 1
 
     separate_audio = bool(audio_src) and audio_src != video_src
-    iv = add(video_src, start, span)
-    a_main = None
-    if audio_src:
-        a_main = f"{add(audio_src, start, span)}:a" if separate_audio else f"{iv}:a"
+    join, a_main = "", None
+    parts = edit.get("parts")
+    if parts:
+        videos, audios, pieces = [], [], [None] * len(parts)
+        if headers:  # web source: a few shots at a time, so the export itself reads local files
+            progress(0, f"Fetching {len(parts)} shots...")
+            with ThreadPoolExecutor(3) as pool:
+                pieces = list(pool.map(lambda p: _fetch_piece(video_src, headers, p[1][0], p[1][1] - p[1][0], pieces_dir,
+                                                              f"shot_{p[0]}.mp4"), enumerate(parts)))
+            progress(0, None)
+        for (a, b), piece in zip(parts, pieces):
+            n = add(piece, 0.0, b - a, picture=True) if piece else add(video_src, a, b - a, picture=True)
+            videos.append(f"{n}:v")
+            if audio_src:
+                audios.append(f"{add(audio_src, a, b - a)}:a" if separate_audio else f"{n}:a")
+        join = join_graph([b - a for a, b in parts], videos, audios) + ";"
+        v_main, a_main = "vin", "ain" if audio_src else None
+    else:
+        iv = add(video_src, start, span, picture=True)
+        v_main = f"{iv}:v"
+        if audio_src:
+            a_main = f"{add(audio_src, start, span)}:a" if separate_audio else f"{iv}:a"
     v_cold = a_cold = None
     cold_src = video_src
     if cold and headers:  # web source: fetch the few cold-open seconds first, so the export needs one connection
-        cold_src = _fetch_piece(video_src, headers, start + cold[0], cold[1] - cold[0], workdir) or video_src
+        cold_src = _fetch_piece(video_src, headers, start + cold[0], cold[1] - cold[0], pieces_dir) or video_src
     if cold:
-        ic = add(cold_src, start + cold[0] if cold_src == video_src else 0.0, cold[1] - cold[0])
+        ic = add(cold_src, start + cold[0] if cold_src == video_src else 0.0, cold[1] - cold[0], picture=True)
         v_cold = f"{ic}:v"
         if audio_src:
             a_cold = f"{add(audio_src, start + cold[0], cold[1] - cold[0])}:a" if separate_audio else f"{ic}:a"
-    music = f"{add(music_file, 0, 0, loop=True)}:a" if music_file and audio_src else None
+    music = f"{add(music_file, 0, 0, loop=True)}:a" if music_file else None
     out_w, out_h = SIZES.get(str(resolution), SIZES["1080"])
-    graph = build_graph(plan=plan, ass_name=ass_name, out_w=out_w, out_h=out_h, edit=edit, v_main=f"{iv}:v",
+    graph = join + build_graph(plan=plan, ass_name=ass_name, out_w=out_w, out_h=out_h, edit=edit, v_main=v_main,
                         a_main=a_main, v_cold=v_cold, a_cold=a_cold, music=music)
     if intro_image:
         inputs.extend(["-framerate", "30", "-loop", "1", "-t", f"{INTRO:.2f}", "-i", str(intro_image)])
@@ -217,7 +289,8 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
         graph = graph.replace("format=yuv420p[v]", "setsar=1,format=yuv420p[vm]")
         graph += (f";[{ii}:v]scale={out_w}:{out_h}:out_range=tv,setsar=1,format=yuv420p[vi];"
                   "[vi][vm]concat=n=2:v=1:a=0[v]")
-        if a_main:
+        if a_main or music:
+            graph = graph.replace(":d=1.2[a]", ":d=1.2[am]") if not a_main else graph
             graph = graph.replace("channel_layouts=stereo[a]", "channel_layouts=stereo[am]")
             graph += f";[am]adelay={int(INTRO * 1000)}:all=1[a]"
         dur += INTRO
@@ -233,7 +306,7 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
         if i and encoders[i - 1] == enc and "403" not in last_err:
             continue  # the repeat is only for network refusals
         cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
-               *inputs, "-filter_complex", graph, "-map", "[v]", *(["-map", "[a]"] if a_main else []),
+               *_decode_with(inputs, enc), "-filter_complex", graph, "-map", "[v]", *(["-map", "[a]"] if a_main or music else []),
                "-t", f"{dur:.3f}"]
         fast = quality == "preview"
         if enc == "nvenc" and fast:
@@ -247,7 +320,7 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
             cmd += ["-c:v", "libx264", "-preset", "ultrafast" if fast else "veryfast", "-crf", str(crf), "-maxrate", maxrate,
                     "-bufsize", bufsize, "-profile:v", "high", "-threads", "4"]
         cmd += ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-c:a", "aac", "-b:a", "128k" if fast else "160k", "-ar", "48000", "-movflags", "+faststart", str(part)]
+                "-c:a", "aac", "-b:a", "128k" if fast else "160k", "-ar", "48000", "-movflags", "+faststart", str(unfinished)]
         progress(0, f"Rendering ({'GPU NVENC' if enc == 'nvenc' else 'CPU x264'})...")
         proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=_NO_WINDOW, text=True, encoding="utf-8", errors="replace")
@@ -262,17 +335,17 @@ def render(*, video_src: str, audio_src: str | None, start: float, end: float, p
             err = proc.stderr.read()
             proc.wait()
         except BaseException:
-            stop_process(proc, part)  # cancelled: don't leave FFmpeg running
+            stop_process(proc, unfinished)  # cancelled: don't leave FFmpeg running
             raise
-        if proc.returncode == 0 and part.is_file() and part.stat().st_size > 1000:
-            problem = _check_output(part, dur, want_audio=separate_audio)
+        if proc.returncode == 0 and unfinished.is_file() and unfinished.stat().st_size > 1000:
+            problem = _check_output(unfinished, dur, want_audio=separate_audio)
             if not problem:
-                part.replace(out_path)  # only finished, checked files get the real name
+                unfinished.replace(out_path)  # only finished, checked files get the real name
                 return out_path
             err = f"{problem} (HTTP 403 suspected: a web stream stopped early)" if headers else problem
         last_err = err.strip()[-1200:]
         log.warning("Render with %s failed: %s", enc, last_err)
-        part.unlink(missing_ok=True)
+        unfinished.unlink(missing_ok=True)
     raise MediaError(f"Render failed: {last_err}")
 
 

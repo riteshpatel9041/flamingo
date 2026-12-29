@@ -1,10 +1,11 @@
 """Text AI providers, tried in order:
-  1. Gemini (free AI Studio key)
+  1. Gemini (free AI Studio key); when the chosen model is busy or used up, its lighter sibling on the same key
   2. Groq chat models (free, reuses the Groq transcription key)
   3. any OpenAI-compatible endpoint (OmniRoute, OpenRouter, Ollama, LM Studio...)
 Everything returns parsed JSON."""
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -36,6 +37,8 @@ class QuotaError(LLMError):
         self.wait = wait
 
 
+GEMINI_BACKUP = "gemini-flash-lite-latest"  # has its own free quota and is rarely overloaded
+GROQ_EYES = "qwen/qwen3.8-27b"  # the Groq model that can look at pictures
 HANG_REST = 300  # seconds to skip a provider that didn't answer in time
 
 _resting: dict[str, float] = {}  # provider -> time it may be asked again
@@ -66,8 +69,41 @@ def available() -> list[str]:
     return out
 
 
-def ask_json(system: str, user: str, *, max_tokens: int = 8192, temperature: float = 0.3):
-    """Try each configured provider in order; return (parsed_json, provider_name)."""
+def ask_json(system: str, user: str, *, max_tokens: int = 8192, temperature: float = 0.3, patience: float = 0):
+    """Try each configured provider in order; return (parsed_json, provider_name).
+    `patience`: when every provider is only resting, wait up to this many seconds for one (background work)."""
+    try:
+        return _ask_once(system, user, max_tokens, temperature)
+    except LLMError:
+        size = len(system) + len(user)
+        ready = min((_resting.get(p, 0) for p in available() if size <= PROMPT_LIMIT[p]), default=0)
+        wait = ready - time.time()
+        if not 0 < wait <= patience:
+            raise
+        log.info("AI limit reached; continuing in %.0f s", wait)
+        time.sleep(wait + 1)
+        return _ask_once(system, user, max_tokens, temperature)
+
+
+def ask_about_picture(system: str, user: str, jpeg: bytes, *, max_tokens: int = 6000, temperature: float = 0.2):
+    """Like ask_json, about one picture. Only Gemini and Groq are asked."""
+    s, errors = load_settings(), []
+    picture = base64.b64encode(jpeg).decode()
+    for provider, resting in (("gemini", "gemini"), ("groq", GROQ_EYES)):
+        if provider not in available() or _resting.get(resting, 0) > time.time():
+            continue
+        try:
+            call = _gemini if provider == "gemini" else _groq_picture
+            return parse_json(call(s, system, user, max_tokens, temperature, picture)), provider
+        except QuotaError as exc:
+            _resting[resting] = time.time() + exc.wait
+            errors.append(f"{provider}: {exc}")
+        except (LLMError, httpx.HTTPError, ValueError) as exc:
+            errors.append(f"{provider}: {exc or 'no answer in time'}")
+    raise LLMError("; ".join(errors) or "No AI that can look at pictures is ready")
+
+
+def _ask_once(system: str, user: str, max_tokens: int, temperature: float):
     s = load_settings()
     errors = []
     for provider in available():
@@ -94,16 +130,16 @@ def ask_json(system: str, user: str, *, max_tokens: int = 8192, temperature: flo
     raise LLMError("; ".join(errors) or "No AI provider configured")
 
 
-def _post_with_retry(url: str, *, headers: dict, payload: dict, timeout: float = 180) -> dict:
+def _post_with_retry(url: str, *, headers: dict, payload: dict, timeout: float = 180, tries: int = 3) -> dict:
     # Two quick retries, then give up so the next provider (e.g. Groq) can answer instead of waiting minutes.
-    for attempt in range(3):
+    for attempt in range(tries):
         r = httpx.post(url, headers=headers, json=payload, timeout=timeout)
         if r.status_code == 200:
             return r.json()
         quota = _quota_error(r)
         if quota:
             raise quota
-        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < tries - 1:
             wait = float(r.headers.get("retry-after", 0) or 0) or 4 * (attempt + 1)
             if wait > 30:
                 break
@@ -116,19 +152,41 @@ def _post_with_retry(url: str, *, headers: dict, payload: dict, timeout: float =
     raise LLMError("rate limited (free-tier quota reached?)")
 
 
-def _gemini(s: dict, system: str, user: str, max_tokens: int, temperature: float) -> str:
+def _gemini(s: dict, system: str, user: str, max_tokens: int, temperature: float, picture: str = "") -> str:
+    main = s["gemini_model"]
+    if main != GEMINI_BACKUP and _resting.get(main, 0) <= time.time():
+        try:
+            return _gemini_model(main, s, system, user, max_tokens, temperature, picture, tries=1)
+        except QuotaError as exc:
+            _resting[main] = time.time() + exc.wait
+            log.warning("%s: %s", main, exc)
+        except httpx.TimeoutException:
+            _resting[main] = time.time() + HANG_REST
+            log.warning("%s did not answer in time; using %s for %d s", main, GEMINI_BACKUP, HANG_REST)
+        except LLMError as exc:
+            if "key rejected" in str(exc):
+                raise
+            _resting[main] = time.time() + 180
+            log.warning("%s is not available (%s); using %s", main, str(exc)[:80], GEMINI_BACKUP)
+    return _gemini_model(GEMINI_BACKUP, s, system, user, max_tokens, temperature, picture, tries=3)
+
+
+def _gemini_model(model: str, s: dict, system: str, user: str, max_tokens: int, temperature: float, picture: str,
+                  tries: int) -> str:
+    look = [{"inlineData": {"mimeType": "image/jpeg", "data": picture}}] if picture else []
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "contents": [{"role": "user", "parts": [*look, {"text": user}]}],
         "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens,
                              "responseMimeType": "application/json",
                              # light thinking: ~3x faster picks, same quality for this task
-                             "thinkingConfig": ({"thinkingBudget": 1024} if "gemini-2" in s["gemini_model"]
+                             "thinkingConfig": ({"thinkingBudget": 1024} if "gemini-2" in model
                                                 else {"thinkingLevel": "low"})},
     }
-    data = _post_with_retry(GEMINI_URL.format(model=s["gemini_model"]),
+    data = _post_with_retry(GEMINI_URL.format(model=model),
                             headers={"x-goog-api-key": s["gemini_api_key"]}, payload=payload,
-                            timeout=90 if len(user) > 8000 else 40)  # a busy Gemini can hang; let the backup answer instead
+                            tries=tries,
+                            timeout=75 if len(user) > 8000 else 45 if picture else 30)  # a busy Gemini can hang; let the backup answer instead
     try:
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -147,6 +205,21 @@ def _groq(s: dict, system: str, user: str, max_tokens: int, temperature: float) 
         payload["reasoning_effort"] = "low"  # faster, and leaves the token budget for the answer
     data = _post_with_retry(GROQ_CHAT_URL, headers={"Authorization": f"Bearer {s['groq_api_key']}"},
                             payload=payload, timeout=120)
+    try:
+        return data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError) as exc:
+        raise LLMError("empty Groq reply") from exc
+
+
+def _groq_picture(s: dict, system: str, user: str, max_tokens: int, temperature: float, picture: str) -> str:
+    payload = {"model": GROQ_EYES, "temperature": temperature, "max_completion_tokens": min(max_tokens, 6000),
+               "response_format": {"type": "json_object"},
+               "messages": [{"role": "system", "content": system + "\nReply with JSON only."},
+                            {"role": "user", "content": [
+                                {"type": "text", "text": user},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{picture}"}}]}]}
+    data = _post_with_retry(GROQ_CHAT_URL, headers={"Authorization": f"Bearer {s['groq_api_key']}"},
+                            payload=payload, timeout=60)
     try:
         return data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError) as exc:
@@ -189,6 +262,14 @@ def parse_json(text: str):
             except json.JSONDecodeError:
                 continue
     raise ValueError("reply was not valid JSON")
+
+
+def rows(reply, key: str) -> list[dict]:
+    """The list of answers in a reply. Models send {"key": [...]}, [{"key": [...]}] or just the list."""
+    if isinstance(reply, list) and len(reply) == 1 and isinstance(reply[0], dict) and isinstance(reply[0].get(key), list):
+        reply = reply[0]
+    found = reply.get(key) if isinstance(reply, dict) else reply
+    return [r for r in found if isinstance(r, dict)] if isinstance(found, list) else []
 
 
 def test_connection() -> dict:

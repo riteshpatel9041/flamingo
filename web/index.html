@@ -9,27 +9,25 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">🦩 <b>Flamingo</b> <span class="tag">free AI clipper</span></div>
+  <div class="brand">🦩 Flamingo</div>
   <div class="chips" id="chips"></div>
-  <button class="btn ghost" id="btnSettings" title="API keys and engines">⚙ Settings</button>
+  <button class="btn small ghost" id="btnSettings" title="API keys and engines">⚙ Settings</button>
 </header>
 
 <div class="layout">
   <aside class="side">
-    <section class="card">
-      <h2>New project</h2>
-      <label class="lbl" for="source">YouTube link or video file</label>
-      <div class="row">
-        <input id="source" type="text" placeholder="https://youtube.com/watch?v=…  or  D:\Videos\talk.mp4" autocomplete="off">
+    <section>
+      <h2>New video</h2>
+            <div class="row">
+        <input id="source" type="text" placeholder="Paste a YouTube link or pick a file" aria-label="YouTube link or video file" autocomplete="off">
         <button class="btn" id="btnBrowse" title="Pick a file on this PC">📁</button>
       </div>
       <p class="hint" id="linkHint" hidden>Only the audio and the clip seconds are fetched, never the full video. Use videos you own or have permission to use.</p>
       <div id="newOptions"></div>
-      <button class="btn primary wide" id="btnCreate">✨ Find clips</button>
-      <p class="hint">Caption, framing and export settings live in each project's <b>Settings</b> tab and are remembered for new projects.</p>
+      <button class="btn primary wide" id="btnCreate">Find clips</button>
     </section>
 
-    <section class="card">
+    <section>
       <h2>Projects</h2>
       <div id="projectList" class="plist"><div class="empty">No projects yet.</div></div>
     </section>
@@ -40,12 +38,13 @@
     <div id="projectView">
       <div class="welcome">
         <h1>Turn long videos into vertical clips</h1>
+        <p>Talks, vlogs and podcasts are cut by what is said. Machines, sport and scenery are cut by what is seen.</p>
         <ol>
-          <li>Paste a YouTube link or pick a video file.</li>
-          <li>Flamingo transcribes it (English, Hindi or Hinglish) and picks the best moments.</li>
-          <li>Tune captions, framing and quality in <b>Settings</b>, tweak each clip, then export.</li>
+          <li>Paste a YouTube link or pick a video file, then press Find clips.</li>
+          <li>Check the suggestions. Trim them by clicking the words, and preview the final cut.</li>
+          <li>Export. Captions, cover and post text are made for you.</li>
         </ol>
-        <p class="hint">Tip: add free Groq and Gemini keys in <b>⚙ Settings</b> (top right) for faster transcription and smarter picks. Without keys everything still runs locally.</p>
+        <p class="hint">Free Groq and Gemini keys (⚙ Settings, top right) give faster transcription and better picks. Without keys everything runs on this PC.</p>
       </div>
     </div>
   </main>
@@ -93,6 +92,12 @@
       <legend>Rendering</legend>
       <label class="check"><input type="checkbox" name="use_nvenc"> Use NVIDIA GPU encoder (NVENC) when available</label>
     </fieldset>
+    <fieldset>
+      <legend>Facebook (with PostGenie)</legend>
+      <label class="lbl">PostGenie's main folder (it holds one folder per Page)</label>
+      <input name="facebook_folder" type="text" autocomplete="off" placeholder="D:\…\Facebook-AutoPoster">
+      <p class="hint">Choose the Pages in each project's Settings tab. Clips are scheduled while PostGenie is running and the Page is turned on there. Post only videos you own or have permission to use.</p>
+    </fieldset>
     <div id="testResult" class="hint"></div>
     <div class="actions">
       <button type="button" class="btn" id="btnTest">Test connections</button>
@@ -121,6 +126,29 @@
     <span class="spacer"></span>
     <button class="btn ghost" id="btnCapClose">Cancel</button>
     <button class="btn primary" id="btnCapSave">Save captions</button></div>
+</dialog>
+
+<!-- Start and end of a clip -->
+<dialog id="dlgTrim" class="dlg wide">
+  <h2 id="trimTitle">Set start and end</h2>
+  <div class="hint" id="trimHint"></div>
+  <div class="trim">
+    <div><div class="screen" id="trimScreen"></div><div id="trimEdges"></div></div>
+    <div id="trimBody" class="words"></div>
+  </div>
+  <div class="actions"><b id="trimLen"></b><span class="spacer"></span>
+    <button class="btn ghost" id="btnTrimClose">Cancel</button>
+    <button class="btn primary" id="btnTrimSave">Save</button></div>
+</dialog>
+
+<!-- Send a clip to Facebook Pages -->
+<dialog id="dlgFacebook" class="dlg">
+  <h2>Send to Facebook</h2>
+  <p class="hint">PostGenie schedules it as a public post at each Page's next free time.</p>
+  <div id="fbPages"></div>
+  <div class="actions"><span class="spacer"></span>
+    <button class="btn ghost" id="btnFbClose">Cancel</button>
+    <button class="btn primary" id="btnFbSend">Send</button></div>
 </dialog>
 
 <!-- Add a clip by hand -->
