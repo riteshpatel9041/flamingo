@@ -541,19 +541,20 @@ def render_clip(ctx: JobContext, pid: str, clip_id: str, overrides: dict | None 
     extras = {"cold": None, "keys": []}
     if src_words and (opts["cold_open"] or (opts["keyword_pop"] and opts["captions"])):
         extras = _clip_extras(pid, clip, src_words, project.get("sentences", []), ctx)
-    silences = None
+    silences, breaths = None, []
     if src_words and (opts["trim_silence"] != "off" or opts["tight_end"] or opts["cold_open"]):
         sound = _local_audio(pid, src["url"], ctx) if src["kind"] == "url" else src["path"]
         if sound:
             try:
-                silences = find_silences(sound, a0, clip_len)
+                breaths = find_silences(sound, a0, clip_len, 0.1)  # short ones are enough to start a teaser in
+                silences = [q for q in breaths if q[1] - q[0] >= 0.25]
             except MediaError as exc:
                 log.warning("Pause detection skipped: %s", exc)
     segments = reels.keep_segments(src_words, clip_len, reels.GAPS[opts["trim_silence"]], opts["tight_end"], silences,
                                    keep_until=(clip.get("keep_until") or 0.0) - a0)
     cold = tuple(extras["cold"]) if opts["cold_open"] and extras.get("cold") else None
-    if cold and silences:
-        cold = reels.snap_span(cold, silences)
+    if cold and silences is not None:
+        cold = reels.snap_span(cold, breaths)
     timeline, out_len = reels.build_timeline(segments, cold)
 
     if opts["captions"] and not parts:

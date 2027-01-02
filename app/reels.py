@@ -88,15 +88,18 @@ def snap_words(words: list[dict], segments: list[tuple[float, float]]) -> list[d
 
 
 def snap_span(span: tuple[float, float] | None, silences: list[tuple[float, float]]) -> tuple[float, float] | None:
-    """Trim silence off both ends of a cold-open span."""
+    """Move both ends of a cold-open span into real pauses. None when there is no pause near enough: speech-to-text
+    timings are too rough to cut by, and a teaser that starts or stops inside a word sounds like a broken clip."""
     if not span:
         return None
     a, b = span
-    for s0, s1 in silences:
-        if s0 <= a < s1:
-            a = max(a, s1 - 0.05)
-        if s0 < b <= s1 + 0.05:
-            b = min(b, s0 + 0.15)
+    before = [q for q in silences if a - 0.8 <= q[1] <= a + 0.35]  # the voice starts where a pause ends
+    after = [q for q in silences if b - 0.5 <= q[0] <= b + 0.8]    # and stops where the next one begins
+    if not before or not after:
+        return None
+    s0, s1 = min(before, key=lambda q: abs(q[1] - a))
+    e0, e1 = min(after, key=lambda q: abs(q[0] - b))
+    a, b = max(s0, s1 - 0.1), min(e1, e0 + 0.15)
     return (round(a, 3), round(b, 3)) if b - a >= 1.0 else None
 
 

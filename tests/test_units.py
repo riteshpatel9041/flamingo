@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import numpy as np
 import pytest
 from pathlib import Path
@@ -285,6 +286,40 @@ def test_cold_open_words_play_first_and_in_place():
     assert mapped[0]["s"] == 0.1 and mapped[0].get("k") and mapped[3]["s"] == 7.5
     lines, texts = reels.map_lines([[words[0]], words[1:]], timeline, ["Intro!", "Big reveal"])
     assert texts == ["Big reveal", "Intro!", "Big reveal"] and len(lines) == 3
+
+
+def test_teaser_starts_and_ends_in_a_pause_or_is_left_out():
+    from app import reels
+    pauses = [(4.0, 4.6), (8.1, 8.3), (12.0, 12.5)]
+    assert reels.snap_span((4.5, 8.2), pauses) == (4.5, 8.25)    # starts just before the voice, ends just after it
+    assert reels.snap_span((4.9, 7.8), pauses) == (4.5, 8.25)    # rough word times: moved to the pauses next to them
+    assert reels.snap_span((6.0, 8.2), pauses) is None           # would start inside a word
+    assert reels.snap_span((4.5, 10.0), pauses) is None          # would stop inside a word
+    assert reels.snap_span((4.5, 8.2), []) is None and reels.snap_span(None, pauses) is None
+
+
+def test_sound_level_is_steady_and_starts_softly(tmp_path):
+    import numpy as np
+    from app.config import FFMPEG
+    from app.render import LOUDNESS, render
+    if not FFMPEG:
+        pytest.skip("FFmpeg not installed")
+    src, out = tmp_path / "src.mp4", tmp_path / "out.mp4"
+    # Loud for 3 seconds, then a tenth of it: loudnorm by itself drifts on this.
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:d=12", "-f", "lavfi", "-i",
+            "aevalsrc='if(lt(t,4),0.3,0.03)*sin(2*PI*440*t)':d=12:s=48000", "-shortest", src)
+    render(video_src=str(src), audio_src=str(src), start=1, end=11, plan={"layout": "fit"}, ass_path=None,
+           out_path=out, workdir=tmp_path, resolution="540", quality="preview")
+    pcm = subprocess.run([FFMPEG, "-v", "error", "-i", str(out), "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"],
+                         capture_output=True).stdout
+    x = np.frombuffer(pcm, np.float32)
+
+    def db(a, b):
+        return 20 * np.log10(np.sqrt((x[int(a * 48000):int(b * 48000)] ** 2).mean()) + 1e-6)
+    assert db(0, 0.01) < db(0.2, 0.5) - 8                                   # no burst at the very start
+    assert abs(db(0.2, 0.5) - db(2.2, 2.5)) < 1 and abs(db(4, 4.5) - db(9, 9.5)) < 1   # the level never drifts
+    assert abs((db(1, 2) - db(6, 7)) - 20) < 1.5                            # quiet stays quieter than loud
+    assert LOUDNESS - 6 < db(1, 2) < 0
 
 
 def test_zoom_flips_at_cuts_and_keywords_match_by_time():

@@ -3,6 +3,7 @@ with an automatic CPU (x264) fallback."""
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,8 @@ QUALITY = {"high": (21, 20, "10M"), "balanced": (25, 23, "8M"), "small": (29, 27
            "preview": (30, 28, "2500K")}  # quick preview: fastest encoder settings
 
 INTRO = 0.1  # seconds the cover shows as the first frame
+SOFT_START, SOFT_END = 0.05, 0.08  # the whole clip's sound comes in and goes out this gently
+LOUDNESS, PEAK = -14.0, -1.5  # target level (LUFS) and highest peak (dBTP)
 FADE = 0.008  # sound fades this long on both sides of a cut: too short to hear, long enough to avoid a click
 # HDR (most new phones record it) squeezed into normal colours; shown as it is, it looks grey and washed out
 TONEMAP = ("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0,"
@@ -110,25 +113,51 @@ def build_graph(*, plan: dict, ass_name: str | None, out_w: int, out_h: int, edi
         g.append(chain + "format=yuv420p[v]")
 
     if a_main:
-        norm = "loudnorm=I=-14:TP=-1.5:LRA=11," if edit.get("loudnorm", True) else ""
+        norm = _level(edit)
+        g.append(f"[ca]afade=t=in:d={SOFT_START},"
+                 f"afade=t=out:st={max(0.0, edit['out_len'] - SOFT_END):.3f}:d={SOFT_END}[cs]")
         fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         if music:
             vol = edit.get("music_volume", 0.12)
             fade_at = max(0.0, edit["out_len"] - 1.2)
-            g.append(f"[ca]{fmt},asplit=2[voice][key]")
+            g.append(f"[cs]{fmt},asplit=2[voice][key]")
             g.append(f"[{music}]{fmt},volume={vol:.3f},afade=t=out:st={fade_at:.2f}:d=1.2[mus]")
             g.append("[mus][key]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=350[duck]")
             g.append(f"[voice][duck]amix=inputs=2:duration=first:normalize=0,{norm}{fmt}[a]")
         else:
-            g.append(f"[ca]{norm}{fmt}[a]")
+            g.append(f"[cs]{norm}{fmt}[a]")
     elif music:  # a silent video: the music is all there is
         g.append(f"[{music}]{norm_fmt(edit)},afade=t=out:st={max(0.0, edit['out_len'] - 1.2):.2f}:d=1.2[a]")
     return ";".join(g)
 
 
+def _level(edit: dict) -> str:
+    """The filter that brings the sound to the target level. With a measured `edit["gain"]` the whole clip gets the same
+    gain; loudnorm on its own guesses as it goes, so the level audibly drifts in the first seconds."""
+    if not edit.get("loudnorm", True):
+        return ""
+    if edit.get("gain") is None:
+        return f"loudnorm=I={LOUDNESS:g}:TP={PEAK:g}:LRA=11,"
+    return f"volume={edit['gain']:.2f}dB,alimiter=limit={10 ** (PEAK / 20):.3f}:attack=5:release=80:level=0:latency=1,"
+
+
+def measure_gain(src: str, ranges: list[tuple[float, float]]) -> float | None:
+    """dB that bring these parts (seconds) of a local file to the target level; None when it can't be measured."""
+    first, last = min(a for a, _ in ranges), max(b for _, b in ranges)
+    keep = "+".join(f"between(t,{a - first:.3f},{b - first:.3f})" for a, b in ranges)
+    res = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-ss", f"{first:.3f}", "-t", f"{last - first:.3f}", "-i", src,
+                          "-vn", "-sn", "-af", f"aselect='{keep}',asetpts=N/SR/TB,ebur128=peak=true", "-f", "null", "-"],
+                         capture_output=True, creationflags=_NO_WINDOW, text=True, encoding="utf-8", errors="replace")
+    summary = res.stderr.rpartition("Summary:")[2]
+    level, peak = (re.search(p, summary) for p in (r"I:\s+(-?[\d.]+) LUFS", r"Peak:\s+(-?[\d.]+) dBFS"))
+    if res.returncode or not level or not peak or float(level[1]) < -60:  # silence: nothing to bring up
+        return None
+    # A few loud moments may be held down by the limiter, but not so much that everything sounds squashed.
+    return round(min(LOUDNESS - float(level[1]), PEAK - float(peak[1]) + 9, 25), 2)
+
+
 def norm_fmt(edit: dict) -> str:
-    norm = "loudnorm=I=-14:TP=-1.5:LRA=11," if edit.get("loudnorm", True) else ""
-    return norm + "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    return _level(edit) + "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
 
 
 def join_graph(lengths: list[float], videos: list[str], audios: list[str] | None) -> str:
@@ -225,6 +254,8 @@ def _render(*, video_src: str, audio_src: str | None, start: float, end: float, 
     cold = edit.get("cold")
     edit["out_len"] = dur = max(0.2, sum(b - a for a, b in edit["segments"]) + ((cold[1] - cold[0]) if cold else 0))
     edit["loudnorm"] = loudnorm
+    if loudnorm and audio_src and Path(audio_src).is_file():
+        edit["gain"] = measure_gain(audio_src, edit.get("parts") or [(start + a, start + b) for a, b in edit["segments"]])
     if ass_path:
         ensure_fonts(workdir)
     ass_name = None
