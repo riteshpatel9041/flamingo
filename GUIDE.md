@@ -11,7 +11,30 @@ A step-by-step guide for first-time users. No coding needed.
 - **Internet** for setup, YouTube links and the free AI keys.
 - An NVIDIA graphics card is optional. It makes exports faster; without one, your processor does the work.
 
-## 1. Install the three free tools
+## 1. Download Flamingo
+
+1. Open the [Flamingo page on GitHub](https://github.com/riteshpatel9041/flamingo).
+2. Click the green **Code** button, then **Download ZIP**.
+3. Right-click the ZIP, choose **Extract All**, and pick a simple place such as `D:\Flamingo`.
+
+If you use Git, this does the same:
+
+```powershell
+git clone https://github.com/riteshpatel9041/flamingo.git
+```
+
+## 2. Install it (once)
+
+Open the extracted folder and double-click **`INSTALL.bat`**. It adds the three free tools Flamingo needs, if they are
+missing, and then sets Flamingo up: Python runs it, FFmpeg cuts the videos, and Node.js is needed for YouTube links only.
+It takes 5 to 20 minutes, depending on your internet. Wait for *"Setup finished"*.
+
+- If Windows shows a blue *"Windows protected your PC"* box, that's its usual warning for downloaded scripts.
+  Click **More info → Run anyway** if you downloaded Flamingo from the page above.
+- If Windows asks for permission to install one of the tools, click **Yes**.
+
+<details>
+<summary>Prefer to install the tools yourself?</summary>
 
 Open the **Start menu**, type **PowerShell**, open it, and run these one at a time:
 
@@ -27,36 +50,17 @@ winget install Gyan.FFmpeg
 winget install OpenJS.NodeJS.LTS
 ```
 
-Python runs Flamingo, FFmpeg cuts the videos, and Node.js is needed for YouTube links only.
-**Close PowerShell when they finish**, so Windows notices the new tools.
+Close PowerShell when they finish, so Windows notices the new tools. Then double-click **`setup.bat`**.
 
-## 2. Download Flamingo
+</details>
 
-1. Open the [Flamingo page on GitHub](https://github.com/riteshpatel9041/flamingo).
-2. Click the green **Code** button, then **Download ZIP**.
-3. Right-click the ZIP, choose **Extract All**, and pick a simple place such as `D:\Flamingo`.
-
-If you use Git, this does the same:
-
-```powershell
-git clone https://github.com/riteshpatel9041/flamingo.git
-```
-
-## 3. Set it up (once)
-
-Open the extracted folder and double-click **`setup.bat`**. It takes a few minutes, longer on slow internet.
-Wait for *"Setup finished"*.
-
-If Windows shows a blue *"Windows protected your PC"* box, that's its usual warning for downloaded scripts.
-Click **More info → Run anyway** if you downloaded Flamingo from the page above.
-
-## 4. Start it
+## 3. Start it
 
 Double-click **`run.bat`**. Your browser opens at <http://127.0.0.1:8000>.
 
 Keep the black window open while you work; closing it stops Flamingo. Next time, just double-click `run.bat` again.
 
-## 5. Add your free AI keys (recommended)
+## 4. Add your free AI keys (recommended)
 
 Flamingo works without keys, but with them it is faster, picks better clips and writes better Hinglish.
 
@@ -67,7 +71,7 @@ Flamingo works without keys, but with them it is faster, picks better clips and 
 
 Use your own keys and don't share them. They stay on your PC, in `storage\settings.json`.
 
-## 6. Make your first clip
+## 5. Make your first clip
 
 1. **Choose a video.** Paste a YouTube link, or click 📁 to pick a file. Only use videos you own or have permission to use.
 2. **Choose the basics** on the left: clip length and number of clips. Leave *Pick clips by* on **Auto**; it also handles
@@ -104,12 +108,12 @@ Python, FFmpeg and Node.js can be removed in Windows **Settings → Apps**.
 
 | Problem | What to do |
 |---|---|
-| "Python 3.11-3.13 not found" | Do step 1 again, then run `setup.bat` in a new window |
+| "Python 3.11-3.13 not found" | Run `INSTALL.bat` again. If that doesn't help, restart the PC and run it once more |
 | "FFmpeg not found" | Run `winget install Gyan.FFmpeg`, close the Flamingo window and start `run.bat` again |
-| YouTube error 403 | Install Node.js (step 1), then run `setup.bat` again |
+| YouTube error 403 | Run `INSTALL.bat` again; it adds Node.js if it is missing |
 | The page doesn't open | Check that the black window is still open, then go to <http://127.0.0.1:8000> |
 | Another program uses port 8000 | In PowerShell, inside the Flamingo folder, run `$env:FLAMINGO_PORT="8010"; .\run.bat` |
-| Transcribing is very slow | Add a free Groq key (step 5) |
+| Transcribing is very slow | Add a free Groq key (step 4) |
 | No clips found | Widen the clip length in the project's **Settings**, then click **Find clips again** |
 
 More fixes are in the [README](README.md#troubleshooting). Still stuck? [Open an issue](https://github.com/riteshpatel9041/flamingo/issues)

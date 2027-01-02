@@ -15,12 +15,12 @@ usually uses **300-800 MB of RAM**.
 
 **New to this?** Follow the [step-by-step guide](GUIDE.md): installing, adding keys, making your first clip, updating and fixes.
 
-1. Install **Python 3.12** (`winget install Python.Python.3.12`) and **FFmpeg** (`winget install Gyan.FFmpeg`).
-   For YouTube links you also need **Node.js** (`winget install OpenJS.NodeJS.LTS`), which yt-dlp uses to pass YouTube's checks.
-2. Get Flamingo: on its GitHub page choose **Code → Download ZIP** and unzip it (or `git clone` it).
-3. Double-click **`setup.bat`** (first run only).
-4. Double-click **`run.bat`**, and your browser opens at <http://127.0.0.1:8000>.
-5. *(Recommended)* Open **⚙ Settings** and paste two free keys:
+1. Get Flamingo: on its GitHub page choose **Code → Download ZIP** and unzip it (or `git clone` it).
+2. Double-click **`INSTALL.bat`** (first time only). It installs **Python 3.12**, **FFmpeg** and **Node.js** with winget if
+   they are missing (yt-dlp uses Node.js to pass YouTube's checks), then runs `setup.bat`.
+   Already have them, or prefer to install them yourself? Run `setup.bat` instead.
+3. Double-click **`run.bat`**, and your browser opens at <http://127.0.0.1:8000>.
+4. *(Recommended)* Open **⚙ Settings** and paste two free keys:
    * **Groq**: <https://console.groq.com/keys> (fast cloud Whisper, almost no load on your PC; the same key
      also gives a free backup AI, `gpt-oss-120b`, used when Gemini is busy or out of quota)
    * **Gemini**: <https://aistudio.google.com/apikey> (smarter clip picks, Hinglish captions, translation)
